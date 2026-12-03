@@ -80,7 +80,7 @@ Deno.serve(async (req: Request) => {
       const { data: createdUser, error: createErr } = await adminClient.auth.admin.createUser({
         email: resolvedEmail,
         email_confirm: true,
-        password: `${crypto.randomUUID()}-${crypto.randomUUID()}`,
+        password: `Aa1!${crypto.randomUUID().replace(/-/g, "")}`,
         app_metadata: { role: emp.role, employee_id: emp.id },
         user_metadata: { name: emp.name },
       });

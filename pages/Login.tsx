@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 
@@ -76,7 +76,7 @@ const Login: React.FC = () => {
     setError(null);
   };
 
-  const handlePinSubmit = async (e?: React.FormEvent) => {
+  const handlePinSubmit = useCallback(async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (pin.length < 4) {
       setError('Informe um PIN de pelo menos 4 dígitos.');
@@ -97,7 +97,46 @@ const Login: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  };
+  }, [pin, loginWithPin]);
+
+  useEffect(() => {
+    if (mode !== 'pin') return;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (loading) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      if (/^\d$/.test(e.key)) {
+        e.preventDefault();
+        setPin((prev) => (prev.length < 6 ? prev + e.key : prev));
+        setError(null);
+      } else if (e.key === 'Backspace') {
+        e.preventDefault();
+        setPin((prev) => prev.slice(0, -1));
+        setError(null);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        setPin('');
+        setError(null);
+      } else if (e.key === 'Enter' && pin.length >= 4) {
+        e.preventDefault();
+        void handlePinSubmit();
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mode, loading, pin, handlePinSubmit]);
 
   const handleEmailSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -130,13 +169,9 @@ const Login: React.FC = () => {
       <div className="w-full max-w-md bg-white/90 dark:bg-surface-dark/95 backdrop-blur-2xl border border-gray-200/80 dark:border-white/10 rounded-3xl p-8 shadow-2xl">
         {/* Brand Header */}
         <div className="flex flex-col items-center text-center mb-6">
-          <div
-            className="size-16 rounded-2xl bg-center bg-cover shadow-lg mb-3"
-            style={{
-              backgroundImage:
-                'url("https://lh3.googleusercontent.com/aida-public/AB6AXuCBnzIRXgTgzMcDQNVVduVZ6JhsHiyBcr3auxWHPTJltQeWFeDazMOA_kJwun01bkHqS2LVjOkx9njPUB2-1JLf3HuXaGNiHPGJ48pSHWIzA5GLLWt7Lu1zXW3_gOc7Jz4qQPAokHZlUrL0cvkUajH2pneekH72rM5-Y0m2iI-a5pk-l1O93igoEl6T99g76U2AvbVz1a6drE4uicxBBmO9Cij7dNZhjIyDyPh7jp-cy8GyPDew46Z7enYe4OgRCtVxV6SQh6KRcJ0")',
-            }}
-          />
+          <div className="size-16 rounded-2xl bg-primary/15 border border-primary/20 flex items-center justify-center shadow-lg mb-3 overflow-hidden">
+            <img src="/favicon.svg" alt="Gelato Manager" className="size-11 object-contain" />
+          </div>
           <h1 className="text-2xl font-black text-gray-900 dark:text-white font-display tracking-tight">
             Gelato <span className="text-primary font-bold">Manager</span>
           </h1>
@@ -191,7 +226,7 @@ const Login: React.FC = () => {
           <div>
             {/* PIN Indicator */}
             <div className="flex items-center justify-center gap-3 h-14 w-full bg-gray-50 dark:bg-black/20 rounded-2xl border border-gray-200 dark:border-white/10 mb-6">
-              {[0, 1, 2, 3].map((idx) => (
+              {Array.from({ length: Math.max(4, Math.min(6, pin.length)) }).map((_, idx) => (
                 <div
                   key={idx}
                   className={`size-4 rounded-full transition-all duration-200 ${
