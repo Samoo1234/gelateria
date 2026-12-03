@@ -5,8 +5,61 @@ import {
   FormulationTargets,
   TargetDiagnostic,
   PricingMetrics,
-  IngredientTechnicalProfile
+  IngredientTechnicalProfile,
 } from '../types';
+
+function finiteOrZero(value: unknown): number {
+  const num = Number(value);
+  return Number.isFinite(num) ? num : 0;
+}
+
+function finiteOrUndefined(value: unknown): number | undefined {
+  if (value === null || value === undefined || value === '') return undefined;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : undefined;
+}
+
+/**
+ * Faz o parse estrito de números em pt-BR (suporta milhares com "." e decimais com "," ou "." até 6 casas).
+ * Rejeita valores negativos, vazios, NaN ou malformados.
+ */
+export function parsePtBrNumber(raw: string): number | null {
+  const cleaned = raw.replace(/\s+/g, '').trim();
+  if (!cleaned || cleaned.startsWith('-')) return null;
+
+  let normalized: string;
+  if (cleaned.includes(',') && cleaned.includes('.')) {
+    if (!/^\d{1,3}(\.\d{3})+(,\d{1,6})?$/.test(cleaned)) {
+      return null;
+    }
+    normalized = cleaned.replace(/\./g, '').replace(',', '.');
+  } else if (cleaned.includes(',')) {
+    if (!/^\d+(,\d{1,6})?$/.test(cleaned)) {
+      return null;
+    }
+    normalized = cleaned.replace(',', '.');
+  } else if (cleaned.includes('.')) {
+    if (/^\d{1,3}(\.\d{3})+$/.test(cleaned)) {
+      normalized = cleaned.replace(/\./g, '');
+    } else if (/^\d+\.\d{1,6}$/.test(cleaned)) {
+      normalized = cleaned;
+    } else {
+      return null;
+    }
+  } else {
+    if (!/^\d+$/.test(cleaned)) {
+      return null;
+    }
+    normalized = cleaned;
+  }
+
+  const parsed = Number(normalized);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return null;
+  }
+
+  return parsed;
+}
 
 /**
  * Normaliza e extrai de forma resiliente a ficha técnica do ingrediente,
@@ -24,6 +77,109 @@ export function extractTechnicalProfile(raw: any): IngredientTechnicalProfile | 
 }
 
 /**
+ * Converte qualquer quantidade de uma unidade para outra, exigindo densidade (> 0)
+ * exclusivamente quando houver conversão entre massa (kg/g) e volume (L/ml).
+ */
+export function convertQuantityUnit(
+  quantity: number,
+  fromUnit: UnitType,
+  toUnit: UnitType,
+  densityGPerMl?: number | null
+): { value: number; error?: string } {
+  if (!Number.isFinite(quantity) || quantity < 0) {
+    return { value: 0, error: 'Quantidade inválida ou negativa.' };
+  }
+
+  if (fromUnit === toUnit) {
+    return { value: quantity };
+  }
+
+  const isFromMass = fromUnit === 'kg' || fromUnit === 'g';
+  const isToMass = toUnit === 'kg' || toUnit === 'g';
+  const isFromVol = fromUnit === 'L' || fromUnit === 'ml';
+  const isToVol = toUnit === 'L' || toUnit === 'ml';
+
+  if (isFromMass && isToMass) {
+    const grams = fromUnit === 'kg' ? quantity * 1000 : quantity;
+    return { value: toUnit === 'kg' ? grams / 1000 : grams };
+  }
+
+  if (isFromVol && isToVol) {
+    const ml = fromUnit === 'L' ? quantity * 1000 : quantity;
+    return { value: toUnit === 'L' ? ml / 1000 : ml };
+  }
+
+  const validDensity =
+    densityGPerMl !== null &&
+    densityGPerMl !== undefined &&
+    Number.isFinite(Number(densityGPerMl)) &&
+    Number(densityGPerMl) > 0
+      ? Number(densityGPerMl)
+      : null;
+
+  if (isFromVol && isToMass) {
+    if (!validDensity) {
+      return {
+        value: 0,
+        error: `Densidade válida (> 0) obrigatória para converter ${fromUnit} em ${toUnit}.`,
+      };
+    }
+    const ml = fromUnit === 'L' ? quantity * 1000 : quantity;
+    const grams = ml * validDensity;
+    return { value: toUnit === 'kg' ? grams / 1000 : grams };
+  }
+
+  if (isFromMass && isToVol) {
+    if (!validDensity) {
+      return {
+        value: 0,
+        error: `Densidade válida (> 0) obrigatória para converter ${fromUnit} em ${toUnit}.`,
+      };
+    }
+    const grams = fromUnit === 'kg' ? quantity * 1000 : quantity;
+    const ml = grams / validDensity;
+    return { value: toUnit === 'L' ? ml / 1000 : ml };
+  }
+
+  return {
+    value: 0,
+    error: `Conversão incompatível entre "${fromUnit}" e "${toUnit}".`,
+  };
+}
+
+/**
+ * Calcula o custo proporcional do item convertendo para a unidade base de compra/estoque do ingrediente.
+ */
+export function calculateItemCost(
+  quantity: number,
+  itemUnit: UnitType,
+  baseUnit: UnitType | undefined,
+  costPerUnit: number,
+  densityGPerMl?: number | null
+): number {
+  if (
+    !Number.isFinite(quantity) ||
+    !Number.isFinite(costPerUnit) ||
+    quantity < 0 ||
+    costPerUnit < 0
+  ) {
+    return 0;
+  }
+
+  if (baseUnit) {
+    const { value, error } = convertQuantityUnit(quantity, itemUnit, baseUnit, densityGPerMl);
+    if (error) return 0;
+    return Number((value * costPerUnit).toFixed(4));
+  }
+
+  if (itemUnit === 'g' || itemUnit === 'ml') {
+    return Number(((quantity / 1000) * costPerUnit).toFixed(4));
+  }
+
+  return Number((quantity * costPerUnit).toFixed(4));
+}
+
+/**
  * Converte qualquer quantidade e unidade para gramas internamente com validação estrita.
  * Litros (L) e Mililitros (ml) SÓ podem ser convertidos se houver densidade válida (g/ml).
  * Nunca assume densidade 1.0 silenciosamente para líquidos.
@@ -33,8 +189,8 @@ export function normalizeMassInGrams(
   unit: UnitType,
   densityGPerMl?: number | null
 ): { grams: number; error?: string; isPending?: boolean } {
-  if (quantity < 0) {
-    return { grams: 0, error: 'Quantidade não pode ser negativa.' };
+  if (!Number.isFinite(quantity) || quantity < 0) {
+    return { grams: 0, error: 'Quantidade inválida ou negativa.' };
   }
 
   switch (unit) {
@@ -43,21 +199,21 @@ export function normalizeMassInGrams(
     case 'kg':
       return { grams: quantity * 1000 };
     case 'ml': {
-      if (!densityGPerMl || densityGPerMl <= 0) {
+      if (!densityGPerMl || !Number.isFinite(densityGPerMl) || densityGPerMl <= 0) {
         return {
           grams: 0,
           error: 'Conversão de mililitros (ml) para massa requer densidade válida (> 0).',
-          isPending: true
+          isPending: true,
         };
       }
       return { grams: quantity * densityGPerMl };
     }
     case 'L': {
-      if (!densityGPerMl || densityGPerMl <= 0) {
+      if (!densityGPerMl || !Number.isFinite(densityGPerMl) || densityGPerMl <= 0) {
         return {
           grams: 0,
           error: 'Conversão de Litros (L) para massa requer densidade válida (> 0).',
-          isPending: true
+          isPending: true,
         };
       }
       return { grams: quantity * 1000 * densityGPerMl };
@@ -65,7 +221,7 @@ export function normalizeMassInGrams(
     case 'un':
       return {
         grams: 0,
-        error: 'Unidade "un" (descartável/embalagem) não possui massa contínua no mix técnico.'
+        error: 'Unidade "un" (descartável/embalagem) não possui massa contínua no mix técnico.',
       };
     default:
       return { grams: 0, error: `Unidade desconhecida: ${unit}` };
@@ -81,19 +237,23 @@ export function convertGramsToUnit(
   unit: UnitType,
   densityGPerMl?: number | null
 ): number {
+  if (!Number.isFinite(grams) || grams < 0) {
+    return 0;
+  }
+
   switch (unit) {
     case 'g':
       return Number(grams.toFixed(3));
     case 'kg':
       return Number((grams / 1000).toFixed(3));
     case 'ml': {
-      if (!densityGPerMl || densityGPerMl <= 0) {
+      if (!densityGPerMl || !Number.isFinite(densityGPerMl) || densityGPerMl <= 0) {
         throw new Error('Conversão de gramas para mililitros (ml) requer densidade válida (> 0).');
       }
       return Number((grams / densityGPerMl).toFixed(3));
     }
     case 'L': {
-      if (!densityGPerMl || densityGPerMl <= 0) {
+      if (!densityGPerMl || !Number.isFinite(densityGPerMl) || densityGPerMl <= 0) {
         throw new Error('Conversão de gramas para Litros (L) requer densidade válida (> 0).');
       }
       return Number((grams / (1000 * densityGPerMl)).toFixed(6));
@@ -105,15 +265,6 @@ export function convertGramsToUnit(
 
 /**
  * Motor central de formulação técnica pura de sorvetes, açaí e picolés.
- * Calcula frações, componentes, consistência física, POD e PAC por 100g de mistura.
- * 
- * Regras Físico-Químicas Rigorosas:
- * 1. Base interna estritamente em MASSA (gramas).
- * 2. Volumes convertidos unicamente pela densidade específica do ingrediente.
- * 3. Lactose é componente dos sólidos não-gordurosos do leite (ESDL) e NÃO é somada em duplicidade nos sólidos totais.
- * 4. PAC da lactose é calculado estritamente sobre a MASSA DE LACTOSE (massa * lactose_pct * fator_lactose),
- *    jamais sobre a massa inteira do leite líquido!
- * 5. Se faltar densidade ou fatores críticos, o cálculo é marcado com erro explícito de dados.
  */
 export function calculateFormulation(
   items: FormulationIngredientItem[],
@@ -135,10 +286,9 @@ export function calculateFormulation(
   const dataErrors: string[] = [];
 
   for (const item of items) {
-    // Normaliza o perfil técnico caso venha encapsulado
     const prof = extractTechnicalProfile(item.profile);
 
-    // Itens que não entram no mix (ex: casquinha, copo, colher, palito) são desconsiderados na composição física da calda
+    // Itens que não entram no mix (ex: casquinha, copo, colher, palito) não entram na calda
     if (prof && prof.is_mix_ingredient === false) {
       continue;
     }
@@ -148,20 +298,22 @@ export function calculateFormulation(
       dataErrors.push(err);
       missingFactors.push({
         ingredientName: item.ingredientName,
-        missingProperties: ['Ficha técnica completa não cadastrada ou não vinculada']
+        missingProperties: ['Ficha técnica completa não cadastrada ou não vinculada'],
       });
       continue;
     }
 
     const isLiquid = item.unit === 'L' || item.unit === 'ml';
-    const density = prof.density_g_ml;
+    const density = finiteOrUndefined(prof.density_g_ml);
 
     if (isLiquid && (!density || density <= 0)) {
       const err = `Densidade ausente ou inválida para o líquido "${item.ingredientName}". Conversão para massa bloqueada.`;
       dataErrors.push(err);
       missingFactors.push({
         ingredientName: item.ingredientName,
-        missingProperties: ['Densidade ausente ou inválida para conversão de volume (L/ml) em massa (g)']
+        missingProperties: [
+          'Densidade ausente ou inválida para conversão de volume (L/ml) em massa (g)',
+        ],
       });
       continue;
     }
@@ -169,28 +321,26 @@ export function calculateFormulation(
     const { grams, error, isPending } = normalizeMassInGrams(item.quantity, item.unit, density);
 
     if (error || isPending || grams <= 0) {
-      const err = `Quantidade ou conversão inválida para "${item.ingredientName}": ${error || 'Massa menor ou igual a zero.'}`;
+      const err = `Quantidade ou conversão inválida para "${item.ingredientName}": ${
+        error || 'Massa menor ou igual a zero.'
+      }`;
       dataErrors.push(err);
       missingFactors.push({
         ingredientName: item.ingredientName,
-        missingProperties: [error || 'Conversão pendente']
+        missingProperties: [error || 'Conversão pendente'],
       });
       continue;
     }
 
     totalMassG += grams;
 
-    // Custo proporcional do ingrediente
-    let itemCost = 0;
-    if (item.unit === 'kg' || item.unit === 'L') {
-      itemCost = item.quantity * item.costPerUnit;
-    } else if (item.unit === 'g') {
-      itemCost = (item.quantity / 1000) * item.costPerUnit;
-    } else if (item.unit === 'ml') {
-      itemCost = (item.quantity / 1000) * item.costPerUnit;
-    } else {
-      itemCost = item.quantity * item.costPerUnit;
-    }
+    const itemCost = calculateItemCost(
+      item.quantity,
+      item.unit,
+      item.baseUnit,
+      finiteOrZero(item.costPerUnit),
+      density
+    );
     costTotal += itemCost;
 
     const missing: string[] = [];
@@ -199,19 +349,22 @@ export function calculateFormulation(
       missing.push('Propriedades físico-químicas marcadas como ausentes');
     }
 
-    // Componentes individuais em gramas deste ingrediente
-    const fatG = grams * (Number(prof.fat_pct || 0) / 100);
-    const msnfG = grams * (Number(prof.msnf_pct || 0) / 100); // ESDL (Sólidos Não Gordurosos do Leite)
-    const lactoseG = grams * (Number(prof.lactose_pct || 0) / 100);
-    const sucroseG = grams * (Number(prof.sucrose_pct || 0) / 100);
-    const otherSugarsG = grams * (Number(prof.other_sugars_pct || 0) / 100);
-    const waterG = grams * (Number(prof.water_pct || 0) / 100);
+    const fatPctVal = finiteOrZero(prof.fat_pct);
+    const msnfPctVal = finiteOrZero(prof.msnf_pct);
+    const lactosePctVal = finiteOrZero(prof.lactose_pct);
+    const sucrosePctVal = finiteOrZero(prof.sucrose_pct);
+    const otherSugarsPctVal = finiteOrZero(prof.other_sugars_pct);
+    const waterPctVal = finiteOrZero(prof.water_pct);
+    const totalSolidsPctVal = finiteOrZero(prof.total_solids_pct);
 
-    // Sólidos Totais: calculados a partir da ficha do ingrediente
-    // Se total_solids_pct estiver cadastrado, usa o valor da ficha
-    // Caso contrário, deriva por: Gordura + ESDL + Açúcares adicionados + Outros Sólidos
-    // IMPORTANTE: Lactose já é constituinte natural do ESDL, portanto NÃO é adicionada novamente
-    let solidsG = grams * (Number(prof.total_solids_pct || 0) / 100);
+    const fatG = grams * (fatPctVal / 100);
+    const msnfG = grams * (msnfPctVal / 100);
+    const lactoseG = grams * (lactosePctVal / 100);
+    const sucroseG = grams * (sucrosePctVal / 100);
+    const otherSugarsG = grams * (otherSugarsPctVal / 100);
+    const waterG = grams * (waterPctVal / 100);
+
+    let solidsG = grams * (totalSolidsPctVal / 100);
     if (solidsG === 0 && (fatG > 0 || msnfG > 0 || sucroseG > 0 || otherSugarsG > 0)) {
       solidsG = fatG + msnfG + sucroseG + otherSugarsG;
     }
@@ -224,72 +377,63 @@ export function calculateFormulation(
     totalSolidsG += solidsG;
     totalWaterG += waterG;
 
-    // Normalização dos fatores relativos à sacarose (Sacarose = 1.000)
-    let podFactor = Number(prof.pod_factor || 0);
-    if (podFactor > 5) podFactor = podFactor / 100; // Normaliza escala 100 para fração 1.00
+    const rawPod = finiteOrUndefined(prof.pod_factor);
+    const rawPac = finiteOrUndefined(prof.pac_factor);
+    const podFactor = rawPod ?? 0;
+    const pacFactor = rawPac ?? 0;
 
-    let pacFactor = Number(prof.pac_factor || 0);
-    if (Math.abs(pacFactor) > 5) pacFactor = pacFactor / 100;
-
-    // Verificação de fatores pendentes em ingredientes açucarados ou compostos
-    const hasSugarsOrLactose = (sucroseG + otherSugarsG + lactoseG) > 0;
-    if (hasSugarsOrLactose && pacFactor === 0 && podFactor === 0 && sucroseG === 0 && lactoseG === 0) {
-      if (prof.data_status !== 'CONFIRMED') {
-        missing.push('Fatores POD/PAC não especificados para os açúcares presentes');
-      }
+    if (otherSugarsG > 0 && rawPac === undefined && rawPod === undefined && prof.data_status !== 'CONFIRMED') {
+      missing.push('Fatores POD/PAC não especificados para outros açúcares');
     }
 
     if (missing.length > 0) {
       missingFactors.push({
         ingredientName: item.ingredientName,
-        missingProperties: missing
+        missingProperties: missing,
       });
     }
 
     // CÁLCULO FÍSICO DE POD E PAC
-    // 1. Se for ingrediente com modo direto (ex: base comercial pronta com fator fornecido pelo fabricante por grama):
     if (prof.effective_pac_mode === 'DIRECT_FACTOR') {
       weightedPodSum += grams * podFactor;
       weightedPacSum += grams * pacFactor;
     } else {
-      // 2. Modo por componentes físico-químicos:
-      // POD: Sacarose (1.00) + Lactose (0.16) + Outros açúcares (fator específico do ingrediente)
       const lactosePodFactor = 0.16;
-      const ingredientPod = (sucroseG * 1.00) + (lactoseG * lactosePodFactor) + (otherSugarsG * (podFactor || 1.00));
+      const otherPodFactor = rawPod !== undefined ? rawPod : 1.00;
+      const ingredientPod =
+        sucroseG * 1.00 + lactoseG * lactosePodFactor + otherSugarsG * otherPodFactor;
       weightedPodSum += ingredientPod;
 
-      // PAC: Sacarose (1.00) + Lactose (fator da lactose, tipicamente 1.00) + Outros açúcares (fator do açúcar)
-      // A contribuição de PAC do leite vem da LACTOSE (lactoseG * 1.00), JAMAIS multiplicando todo o leite líquido!
-      const lactosePacFactor = prof.pac_factor && prof.pac_factor > 0 ? (prof.pac_factor > 5 ? prof.pac_factor / 100 : prof.pac_factor) : 1.00;
-      const lactosePacContribution = lactoseG * lactosePacFactor;
-      const sucrosePacContribution = sucroseG * 1.00;
-      const otherSugarsPacContribution = otherSugarsG * (pacFactor || 1.00);
-
-      const ingredientPac = sucrosePacContribution + lactosePacContribution + otherSugarsPacContribution;
+      // PAC da lactose em solução equivale a 1.00 (mesma massa molar da sacarose: 342,3 g/mol)
+      const lactosePacFactor = 1.00;
+      const otherPacFactor = rawPac !== undefined ? rawPac : 1.00;
+      const ingredientPac =
+        sucroseG * 1.00 + lactoseG * lactosePacFactor + otherSugarsG * otherPacFactor;
       weightedPacSum += ingredientPac;
     }
   }
 
   const totalSugarG = totalSucroseG + totalOtherSugarsG;
 
-  // Cálculos percentuais por 100g de mistura total (mix)
   const fatPct = totalMassG > 0 ? (totalFatG / totalMassG) * 100 : 0;
   const msnfPct = totalMassG > 0 ? (totalMsnfG / totalMassG) * 100 : 0;
   const sugarPct = totalMassG > 0 ? (totalSugarG / totalMassG) * 100 : 0;
   const totalSolidsPct = totalMassG > 0 ? (totalSolidsG / totalMassG) * 100 : 0;
   const waterPct = totalMassG > 0 ? (totalWaterG / totalMassG) * 100 : 0;
 
-  // POD e PAC por 100g da mistura: (100 / M_total) * soma(equivalente de sacarose em gramas)
   const pod = totalMassG > 0 ? (100 / totalMassG) * weightedPodSum : 0;
   const pac = totalMassG > 0 ? (100 / totalMassG) * weightedPacSum : 0;
 
-  // Custo por kg calculado sobre a MASSA REAL EFETIVA dos ingredientes da fórmula (massa total em kg = totalMassG / 1000)
-  const costPerKg = totalMassG > 0 ? (costTotal / (totalMassG / 1000)) : 0;
+  const costPerKg = totalMassG > 0 ? costTotal / (totalMassG / 1000) : 0;
 
   const hasDataError = dataErrors.length > 0;
   const hasPendingFactors = missingFactors.length > 0 || hasDataError;
   const isCalculationComplete = !hasDataError;
-  const isBalanced = isCalculationComplete && Math.abs(totalMassG - targetWeightG) <= 5 && !hasPendingFactors;
+  const isBalanced =
+    isCalculationComplete &&
+    Number.isFinite(targetWeightG) &&
+    Math.abs(totalMassG - targetWeightG) <= 5 &&
+    !hasPendingFactors;
 
   return {
     totalMassG: Number(totalMassG.toFixed(3)),
@@ -312,19 +456,12 @@ export function calculateFormulation(
     hasPendingFactors,
     hasDataError,
     dataErrors,
-    isCalculationComplete
+    isCalculationComplete,
   };
 }
 
 /**
  * Calcula dinamicamente a quantidade do ingrediente de fechamento (Água ou Leite).
- * Regra: Q_fechamento = Peso_Alvo - Soma(TODOS os outros ingredientes).
- * 
- * CORREÇÕES OBRIGATÓRIAS:
- * 1. Inclui expressamente o 1º ingrediente da lista (começando do índice 0).
- * 2. Converte gramas faltantes para a unidade cadastrada com a DENSIDADE ESPECÍFICA exata.
- * 3. Se a densidade estiver ausente para líquidos, rejeita o cálculo do fechamento.
- * 4. Bloqueia resultado negativo caso a soma dos outros insumos exceda o peso alvo.
  */
 export function calculateClosingIngredient(
   items: FormulationIngredientItem[],
@@ -336,44 +473,54 @@ export function calculateClosingIngredient(
   updatedItems: FormulationIngredientItem[];
   error?: string;
 } {
+  if (!Number.isFinite(targetWeightG) || targetWeightG <= 0) {
+    return {
+      closingQuantity: 0,
+      closingGrams: 0,
+      updatedItems: items,
+      error: 'Peso-alvo da batelada deve ser maior que zero.',
+    };
+  }
+
   const closingItemIndex = items.findIndex((i) => i.ingredientId === closingIngredientId);
   if (closingItemIndex === -1) {
     return {
       closingQuantity: 0,
       closingGrams: 0,
       updatedItems: items,
-      error: 'Ingrediente de fechamento não encontrado na receita.'
+      error: 'Ingrediente de fechamento não encontrado na receita.',
     };
   }
 
   const closingItem = items[closingItemIndex];
+  const closingProfile = extractTechnicalProfile(closingItem.profile);
   const isLiquid = closingItem.unit === 'L' || closingItem.unit === 'ml';
-  const density = closingItem.profile?.density_g_ml;
+  const density = finiteOrUndefined(closingProfile?.density_g_ml);
 
   if (isLiquid && (!density || density <= 0)) {
     return {
       closingQuantity: 0,
       closingGrams: 0,
       updatedItems: items,
-      error: 'O ingrediente de fechamento líquido requer densidade cadastrada válida (g/ml).'
+      error: 'O ingrediente de fechamento líquido requer densidade cadastrada válida (g/ml).',
     };
   }
 
-  // Soma a massa de TODOS os outros ingredientes em gramas, começando do índice 0!
   let sumOtherGrams = 0;
   for (let idx = 0; idx < items.length; idx++) {
     if (idx === closingItemIndex) continue;
     const it = items[idx];
-    if (it.profile && it.profile.is_mix_ingredient === false) continue;
+    const itProfile = extractTechnicalProfile(it.profile);
+    if (itProfile && itProfile.is_mix_ingredient === false) continue;
 
     const itLiquid = it.unit === 'L' || it.unit === 'ml';
-    const itDensity = it.profile?.density_g_ml;
+    const itDensity = finiteOrUndefined(itProfile?.density_g_ml);
     if (itLiquid && (!itDensity || itDensity <= 0)) {
       return {
         closingQuantity: 0,
         closingGrams: 0,
         updatedItems: items,
-        error: `O ingrediente "${it.ingredientName}" não possui densidade cadastrada para conversão precisa da massa.`
+        error: `O ingrediente "${it.ingredientName}" não possui densidade cadastrada para conversão precisa da massa.`,
       };
     }
 
@@ -383,7 +530,7 @@ export function calculateClosingIngredient(
         closingQuantity: 0,
         closingGrams: 0,
         updatedItems: items,
-        error: `Erro ao normalizar ${it.ingredientName}: ${error}`
+        error: `Erro ao normalizar ${it.ingredientName}: ${error}`,
       };
     }
     sumOtherGrams += grams;
@@ -396,7 +543,11 @@ export function calculateClosingIngredient(
       closingQuantity: 0,
       closingGrams: 0,
       updatedItems: items,
-      error: `Os ingredientes inseridos (${(sumOtherGrams / 1000).toFixed(3)} kg) já ultrapassam o peso-alvo (${(targetWeightG / 1000).toFixed(3)} kg). Reduza os outros insumos.`
+      error: `Os ingredientes inseridos (${(sumOtherGrams / 1000).toFixed(
+        3
+      )} kg) já ultrapassam o peso-alvo (${(targetWeightG / 1000).toFixed(
+        3
+      )} kg). Reduza os outros insumos.`,
     };
   }
 
@@ -407,37 +558,31 @@ export function calculateClosingIngredient(
       return {
         ...it,
         quantity: closingQuantity,
-        isClosingIngredient: true
+        isClosingIngredient: true,
       };
     }
     return {
       ...it,
-      isClosingIngredient: false
+      isClosingIngredient: false,
     };
   });
 
   return {
     closingQuantity,
     closingGrams: remainingGrams,
-    updatedItems
+    updatedItems,
   };
 }
 
 /**
  * Diagnóstico comparativo entre os valores calculados da fórmula e as metas desejadas.
- * Identifica desvios e tolerâncias sem mascarar divergências.
- * 
- * Classificação:
- * - OPTIMAL: desvio <= 50% da tolerância
- * - ACCEPTABLE: desvio <= 100% da tolerância
- * - OUT_OF_BOUNDS: desvio > tolerância (exige atenção ou autorização de produção)
- * - PENDING: parâmetros ausentes ou incompletos na ficha técnica
  */
 export function diagnoseRecipe(
   metrics: FormulationCalculatedMetrics,
   targets: FormulationTargets
 ): TargetDiagnostic[] {
   const diagnostics: TargetDiagnostic[] = [];
+  const dataIncomplete = Boolean(metrics.hasDataError || !metrics.isCalculationComplete);
 
   const checkParam = (
     parameter: string,
@@ -447,21 +592,31 @@ export function diagnoseRecipe(
     if (!targetConfig) return;
     const { target, tolerance } = targetConfig;
     const deviation = Number((actual - target).toFixed(2));
-    const isWithinTolerance = Math.abs(deviation) <= tolerance;
+    const isWithinTolerance = !dataIncomplete && Math.abs(deviation) <= tolerance;
 
     let status: 'OPTIMAL' | 'ACCEPTABLE' | 'OUT_OF_BOUNDS' | 'PENDING' = 'OUT_OF_BOUNDS';
 
     const hasMissingForParam = metrics.missingFactors.some((f) =>
       f.missingProperties.some((p) => {
         const pLower = p.toLowerCase();
-        if (parameter.includes('POD') && (pLower.includes('pod') || pLower.includes('ausentes'))) return true;
-        if (parameter.includes('PAC') && (pLower.includes('pac') || pLower.includes('ausentes'))) return true;
+        if (
+          parameter.includes('POD') &&
+          (pLower.includes('pod') || pLower.includes('ausentes'))
+        ) {
+          return true;
+        }
+        if (
+          parameter.includes('PAC') &&
+          (pLower.includes('pac') || pLower.includes('ausentes'))
+        ) {
+          return true;
+        }
         if (parameter.includes('Gordura') && pLower.includes('gordura')) return true;
         return false;
       })
     );
 
-    if (hasMissingForParam) {
+    if (dataIncomplete || hasMissingForParam) {
       status = 'PENDING';
     } else if (Math.abs(deviation) <= tolerance * 0.5) {
       status = 'OPTIMAL';
@@ -476,20 +631,22 @@ export function diagnoseRecipe(
       deviation,
       tolerance,
       isWithinTolerance,
-      status
+      status,
     });
   };
 
   // Verificação da Massa Alvo
   const massDeviation = Number(((metrics.totalMassG - targets.targetWeightG) / 1000).toFixed(3));
+  const massWithinTolerance =
+    !dataIncomplete && Math.abs(metrics.totalMassG - targets.targetWeightG) <= 5;
   diagnostics.push({
     parameter: 'Massa Total (kg)',
     target: Number((targets.targetWeightG / 1000).toFixed(3)),
     actual: Number((metrics.totalMassG / 1000).toFixed(3)),
     deviation: massDeviation,
-    tolerance: 0.005, // 5g de tolerância
-    isWithinTolerance: Math.abs(metrics.totalMassG - targets.targetWeightG) <= 5,
-    status: Math.abs(metrics.totalMassG - targets.targetWeightG) <= 5 ? 'OPTIMAL' : 'OUT_OF_BOUNDS'
+    tolerance: 0.005,
+    isWithinTolerance: massWithinTolerance,
+    status: dataIncomplete ? 'PENDING' : massWithinTolerance ? 'OPTIMAL' : 'OUT_OF_BOUNDS',
   });
 
   checkParam('Gordura (%)', metrics.fatPct, targets.fatPct);
@@ -504,12 +661,10 @@ export function diagnoseRecipe(
 
 /**
  * Cálculos rigorosos de precificação financeira.
- * Separação estrita de Multiplicador, Markup percentual e Margem de Lucro percentual.
- * Evita o erro da planilha onde multiplicador 6,6 era chamado de margem 6,6%.
  */
 export function calculatePricingMetrics(cost: number, price: number): PricingMetrics {
-  const validCost = Math.max(0, cost);
-  const validPrice = Math.max(0, price);
+  const validCost = Math.max(0, finiteOrZero(cost));
+  const validPrice = Math.max(0, finiteOrZero(price));
 
   const profit = validPrice - validCost;
   const multiplier = validCost > 0 ? Number((validPrice / validCost).toFixed(2)) : 0;
@@ -522,20 +677,24 @@ export function calculatePricingMetrics(cost: number, price: number): PricingMet
     multiplier,
     markupPct,
     marginPct,
-    profit: Number(profit.toFixed(2))
+    profit: Number(profit.toFixed(2)),
   };
 }
 
 /**
  * Formatação inequívoca de quantidade e estoque em português brasileiro.
- * Exibe '50 L' ou '5,631 L' conforme a precisão sem induzir à leitura de 50 mil.
  */
-export function formatPtBrStock(quantity: number, unit: string, forceDecimals: boolean = false): string {
+export function formatPtBrStock(
+  quantity: number,
+  unit: string,
+  forceDecimals: boolean = false
+): string {
   const num = Number(quantity || 0);
+  const safe = Number.isFinite(num) ? num : 0;
   const formatted = new Intl.NumberFormat('pt-BR', {
-    minimumFractionDigits: forceDecimals ? 3 : (num % 1 === 0 ? 0 : 3),
-    maximumFractionDigits: 3
-  }).format(num);
+    minimumFractionDigits: forceDecimals ? 3 : safe % 1 === 0 ? 0 : 3,
+    maximumFractionDigits: 3,
+  }).format(safe);
 
   return `${formatted} ${unit}`;
 }

@@ -1,87 +1,160 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import Layout from '../components/Layout';
-import { 
-  reportService, 
-  DashboardSummary, 
-  TopProductMetric, 
+import {
+  reportService,
+  SalesReportSummary,
+  TopProductMetric,
   PaymentBreakdown,
-  RecentOrderSummary
+  RecentOrderSummary,
 } from '../services/reportService';
-import { 
-  Download, 
-  Calendar, 
-  CreditCard, 
-  ShoppingBag, 
-  RefreshCw, 
-  DollarSign,
-  TrendingUp,
-  PieChart,
-  FileSpreadsheet
+import { downloadCsv } from '../lib/csvExport';
+import {
+  Calendar,
+  CreditCard,
+  ShoppingBag,
+  RefreshCw,
+  FileSpreadsheet,
+  AlertCircle,
+  CheckCircle2,
 } from 'lucide-react';
 
+function getTodayBRT(): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Sao_Paulo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date());
+
+  const year = parts.find((p) => p.type === 'year')?.value ?? '2026';
+  const month = parts.find((p) => p.type === 'month')?.value ?? '01';
+  const day = parts.find((p) => p.type === 'day')?.value ?? '01';
+  return `${year}-${month}-${day}`;
+}
+
+function getMonthStartBRT(): string {
+  const today = getTodayBRT();
+  return `${today.slice(0, 8)}01`;
+}
+
+function getDaysAgoBRT(days: number): string {
+  const now = new Date();
+  const target = new Date(now.getTime() - days * 24 * 60 * 60 * 1000);
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Sao_Paulo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(target);
+
+  const year = parts.find((p) => p.type === 'year')?.value ?? '2026';
+  const month = parts.find((p) => p.type === 'month')?.value ?? '01';
+  const day = parts.find((p) => p.type === 'day')?.value ?? '01';
+  return `${year}-${month}-${day}`;
+}
+
 const Reports: React.FC = () => {
-  const [summary, setSummary] = useState<DashboardSummary>({
+  const [startDate, setStartDate] = useState<string>(() => getMonthStartBRT());
+  const [endDate, setEndDate] = useState<string>(() => getTodayBRT());
+
+  const [summary, setSummary] = useState<SalesReportSummary>({
     todaySalesTotal: 0,
     todayOrdersCount: 0,
     averageTicket: 0,
     totalProductsSold: 0,
-    monthSalesTotal: 0
+    monthSalesTotal: 0,
+    periodSalesTotal: 0,
+    periodOrdersCount: 0,
+    periodAverageTicket: 0,
+    periodProductsSold: 0,
+    startDate: getMonthStartBRT(),
+    endDate: getTodayBRT(),
   });
   const [topProducts, setTopProducts] = useState<TopProductMetric[]>([]);
   const [payments, setPayments] = useState<PaymentBreakdown[]>([]);
   const [recentOrders, setRecentOrders] = useState<RecentOrderSummary[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [isExporting, setIsExporting] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<{ text: string; type: 'error' | 'success' } | null>(null);
 
-  const loadReportData = async () => {
+  const loadReportData = useCallback(async (customStart?: string, customEnd?: string) => {
+    const effectiveStart = customStart ?? startDate;
+    const effectiveEnd = customEnd ?? endDate;
+
     try {
       setIsLoading(true);
-      const [sum, top, pay, recent] = await Promise.all([
-        reportService.getDashboardSummary(),
-        reportService.getTopSellingProducts(10),
-        reportService.getPaymentBreakdown(),
-        reportService.getRecentOrders(25)
-      ]);
+      setStatusMsg(null);
+      const report = await reportService.getSalesReport({
+        startDate: effectiveStart,
+        endDate: effectiveEnd,
+        topLimit: 10,
+        recentLimit: 25,
+      });
 
-      setSummary(sum);
-      setTopProducts(top);
-      setPayments(pay);
-      setRecentOrders(recent);
+      setSummary(report.summary);
+      setTopProducts(report.topProducts);
+      setPayments(report.paymentBreakdown);
+      setRecentOrders(report.recentOrders);
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao gerar relatórios.';
+      setStatusMsg({ text: msg, type: 'error' });
       console.error('Erro ao gerar relatórios:', err);
     } finally {
       setIsLoading(false);
     }
-  };
+  }, [startDate, endDate]);
 
   useEffect(() => {
-    loadReportData();
-  }, []);
+    void loadReportData();
+  }, [loadReportData]);
 
-  const handleExportCSV = () => {
-    if (recentOrders.length === 0) {
-      alert('Nenhum dado para exportar.');
-      return;
+  const applyPreset = (preset: 'today' | '7days' | 'month') => {
+    const today = getTodayBRT();
+    const newStart =
+      preset === 'today' ? today : preset === '7days' ? getDaysAgoBRT(6) : getMonthStartBRT();
+    setStartDate(newStart);
+    setEndDate(today);
+    void loadReportData(newStart, today);
+  };
+
+  const handleExportCSV = async () => {
+    try {
+      setIsExporting(true);
+      setStatusMsg(null);
+      const allOrders = await reportService.getOrdersForExport(startDate, endDate);
+
+      if (allOrders.length === 0) {
+        setStatusMsg({ text: 'Nenhum pedido encontrado no período para exportar.', type: 'error' });
+        return;
+      }
+
+      const headers = ['Pedido', 'Data e Hora (BRT)', 'Operador', 'Terminal', 'Pagamento', 'Itens', 'Total (R$)'];
+      const rows = allOrders.map((o) => [
+        o.orderNumber,
+        new Date(o.orderDate).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' }),
+        o.employeeName || 'Operador',
+        o.terminalCode || 'PDV',
+        o.paymentMethod || 'OUTRO',
+        o.itemCount,
+        o.total.toFixed(2).replace('.', ','),
+      ]);
+
+      downloadCsv(`relatorio-vendas-${startDate}-a-${endDate}.csv`, headers, rows);
+      setStatusMsg({
+        text: `Exportação concluída: ${allOrders.length} pedidos exportados com segurança.`,
+        type: 'success',
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao exportar CSV.';
+      setStatusMsg({ text: msg, type: 'error' });
+    } finally {
+      setIsExporting(false);
     }
-
-    const headers = 'Pedido,Data,Operador,Terminal,Total\n';
-    const rows = recentOrders.map(o => 
-      `"${o.orderNumber}","${new Date(o.orderDate).toLocaleString('pt-BR')}","${o.employeeName}","${o.terminalCode}","${o.total.toFixed(2)}"`
-    ).join('\n');
-
-    const blob = new Blob([headers + rows], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.setAttribute('href', url);
-    link.setAttribute('download', `relatorio-vendas-${new Date().toISOString().split('T')[0]}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
   };
 
   return (
     <Layout>
-      <div className="p-6 md:p-8 h-full space-y-8 max-w-7xl mx-auto overflow-y-auto">
-        
+      <div className="p-6 md:p-8 h-full space-y-6 max-w-7xl mx-auto overflow-y-auto">
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
@@ -89,72 +162,171 @@ const Reports: React.FC = () => {
               Relatórios & Análise Comercial
             </h1>
             <p className="text-gray-500 dark:text-gray-400 text-sm mt-1">
-              Desempenho de vendas, auditoria de pagamentos e ranking de faturamento.
+              Desempenho de vendas, auditoria de pagamentos e ranking de faturamento por período.
             </p>
           </div>
 
           <div className="flex items-center gap-3">
             <button
-              onClick={loadReportData}
-              className="flex items-center gap-2 px-4 h-10 rounded-xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-surface-dark hover:bg-gray-50 dark:hover:bg-gray-800 text-sm font-bold transition-all shadow-sm cursor-pointer"
+              onClick={() => void loadReportData()}
+              disabled={isLoading}
+              className="flex items-center gap-2 px-4 h-10 rounded-xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-surface-dark hover:bg-gray-50 dark:hover:bg-gray-800 text-sm font-bold transition-all shadow-sm cursor-pointer disabled:opacity-50"
             >
               <RefreshCw className={`size-4 ${isLoading ? 'animate-spin text-primary' : ''}`} />
               <span>Atualizar</span>
             </button>
 
             <button
-              onClick={handleExportCSV}
-              className="flex items-center gap-2 px-5 h-10 rounded-xl bg-primary text-[#0d1b14] hover:bg-opacity-90 text-sm font-black transition-all shadow-sm cursor-pointer active:scale-95"
+              onClick={() => void handleExportCSV()}
+              disabled={isExporting || isLoading}
+              className="flex items-center gap-2 px-5 h-10 rounded-xl bg-primary text-[#0d1b14] hover:bg-opacity-90 text-sm font-black transition-all shadow-sm cursor-pointer active:scale-95 disabled:opacity-50"
             >
               <FileSpreadsheet className="size-4" />
-              <span>Exportar CSV</span>
+              <span>{isExporting ? 'Exportando...' : 'Exportar CSV'}</span>
             </button>
           </div>
         </div>
 
-        {/* Resumo de Desempenho */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-          <div className="p-5 rounded-2xl bg-white dark:bg-surface-dark border border-gray-200 dark:border-gray-800 shadow-sm">
-            <span className="text-xs font-bold uppercase tracking-wider text-gray-400">Faturamento Acumulado</span>
-            <span className="text-3xl font-black text-primary block mt-2">
-              R$ {summary.monthSalesTotal.toFixed(2).replace('.', ',')}
-            </span>
-            <span className="text-xs text-gray-400 mt-1 block">Consolidado do período</span>
+        {/* Filtro de Período */}
+        <div className="p-4 rounded-2xl bg-white dark:bg-surface-dark border border-gray-200 dark:border-gray-800 shadow-sm flex flex-wrap items-end justify-between gap-4">
+          <div className="flex flex-wrap items-end gap-3">
+            <div>
+              <label className="block text-xs font-bold uppercase tracking-wider text-gray-500 mb-1">
+                Data Inicial
+              </label>
+              <input
+                type="date"
+                value={startDate}
+                max={endDate}
+                onChange={(e) => setStartDate(e.target.value)}
+                className="px-3 py-2 rounded-xl border border-gray-300 dark:border-gray-700 bg-white dark:bg-surface-dark text-sm text-gray-900 dark:text-white focus:ring-2 focus:ring-primary focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold uppercase tracking-wider text-gray-500 mb-1">
+                Data Final
+              </label>
+              <input
+                type="date"
+                value={endDate}
+                min={startDate}
+                onChange={(e) => setEndDate(e.target.value)}
+                className="px-3 py-2 rounded-xl border border-gray-300 dark:border-gray-700 bg-white dark:bg-surface-dark text-sm text-gray-900 dark:text-white focus:ring-2 focus:ring-primary focus:outline-none"
+              />
+            </div>
+
+            <button
+              onClick={() => void loadReportData()}
+              disabled={isLoading}
+              className="flex items-center gap-2 px-4 h-10 rounded-xl bg-gray-900 dark:bg-white text-white dark:text-gray-900 text-xs font-bold hover:opacity-90 cursor-pointer"
+            >
+              <Calendar className="size-3.5" />
+              <span>Aplicar</span>
+            </button>
           </div>
 
-          <div className="p-5 rounded-2xl bg-white dark:bg-surface-dark border border-gray-200 dark:border-gray-800 shadow-sm">
-            <span className="text-xs font-bold uppercase tracking-wider text-gray-400">Total de Pedidos</span>
-            <span className="text-3xl font-black text-gray-900 dark:text-white block mt-2">
-              {summary.todayOrdersCount}
-            </span>
-            <span className="text-xs text-gray-400 mt-1 block">Transações finalizadas</span>
-          </div>
-
-          <div className="p-5 rounded-2xl bg-white dark:bg-surface-dark border border-gray-200 dark:border-gray-800 shadow-sm">
-            <span className="text-xs font-bold uppercase tracking-wider text-gray-400">Ticket Médio</span>
-            <span className="text-3xl font-black text-green-600 dark:text-green-400 block mt-2">
-              R$ {summary.averageTicket.toFixed(2).replace('.', ',')}
-            </span>
-            <span className="text-xs text-gray-400 mt-1 block">Receita média por atendimento</span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => applyPreset('today')}
+              className="px-3 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 text-xs font-bold text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 cursor-pointer"
+            >
+              Hoje
+            </button>
+            <button
+              type="button"
+              onClick={() => applyPreset('7days')}
+              className="px-3 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 text-xs font-bold text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 cursor-pointer"
+            >
+              7 dias
+            </button>
+            <button
+              type="button"
+              onClick={() => applyPreset('month')}
+              className="px-3 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 text-xs font-bold text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 cursor-pointer"
+            >
+              Mês Atual
+            </button>
           </div>
         </div>
 
-        {/* Relatório por Forma de Pagamento */}
+        {/* Feedback Banner */}
+        {statusMsg && (
+          <div
+            className={`flex items-center gap-2.5 p-3.5 rounded-xl text-xs font-bold border ${
+              statusMsg.type === 'error'
+                ? 'bg-red-50 text-red-700 border-red-200 dark:bg-red-900/30 dark:text-red-300 dark:border-red-800'
+                : 'bg-green-50 text-green-800 border-green-200 dark:bg-green-900/30 dark:text-green-300 dark:border-green-800'
+            }`}
+          >
+            {statusMsg.type === 'error' ? (
+              <AlertCircle className="size-4 shrink-0" />
+            ) : (
+              <CheckCircle2 className="size-4 shrink-0" />
+            )}
+            <span>{statusMsg.text}</span>
+          </div>
+        )}
+
+        {/* Resumo de Desempenho (100% consistente com o período filtrado) */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className="p-5 rounded-2xl bg-white dark:bg-surface-dark border border-gray-200 dark:border-gray-800 shadow-sm">
+            <span className="text-xs font-bold uppercase tracking-wider text-gray-400">
+              Faturamento do Período
+            </span>
+            <span className="text-3xl font-black text-primary block mt-2">
+              R$ {summary.periodSalesTotal.toFixed(2).replace('.', ',')}
+            </span>
+            <span className="text-xs text-gray-400 mt-1 block">
+              De {startDate.split('-').reverse().join('/')} até {endDate.split('-').reverse().join('/')}
+            </span>
+          </div>
+
+          <div className="p-5 rounded-2xl bg-white dark:bg-surface-dark border border-gray-200 dark:border-gray-800 shadow-sm">
+            <span className="text-xs font-bold uppercase tracking-wider text-gray-400">
+              Pedidos no Período
+            </span>
+            <span className="text-3xl font-black text-gray-900 dark:text-white block mt-2">
+              {summary.periodOrdersCount}
+            </span>
+            <span className="text-xs text-gray-400 mt-1 block">
+              {summary.periodProductsSold} itens vendidos (cancelados excluídos)
+            </span>
+          </div>
+
+          <div className="p-5 rounded-2xl bg-white dark:bg-surface-dark border border-gray-200 dark:border-gray-800 shadow-sm">
+            <span className="text-xs font-bold uppercase tracking-wider text-gray-400">
+              Ticket Médio do Período
+            </span>
+            <span className="text-3xl font-black text-green-600 dark:text-green-400 block mt-2">
+              R$ {summary.periodAverageTicket.toFixed(2).replace('.', ',')}
+            </span>
+            <span className="text-xs text-gray-400 mt-1 block">
+              Receita média por pedido concluído
+            </span>
+          </div>
+        </div>
+
+        {/* Relatório por Forma de Pagamento e Ranking */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
           <div className="p-6 rounded-2xl bg-white dark:bg-surface-dark border border-gray-200 dark:border-gray-800 shadow-sm">
             <h3 className="text-lg font-bold text-gray-900 dark:text-white mb-4 flex items-center gap-2">
               <CreditCard className="size-5 text-primary" />
-              <span>Recebimento por Forma de Pagamento</span>
+              <span>Recebimento Líquido por Pagamento</span>
             </h3>
 
             {payments.length === 0 ? (
               <div className="py-8 text-center text-gray-400 text-sm">
-                Nenhum pagamento registrado ainda.
+                Nenhum pagamento registrado no período.
               </div>
             ) : (
               <div className="space-y-3">
-                {payments.map(p => (
-                  <div key={p.method} className="flex items-center justify-between p-3.5 rounded-xl border border-gray-100 dark:border-gray-800 bg-gray-50/50 dark:bg-gray-800/20">
+                {payments.map((p) => (
+                  <div
+                    key={p.method}
+                    className="flex items-center justify-between p-3.5 rounded-xl border border-gray-100 dark:border-gray-800 bg-gray-50/50 dark:bg-gray-800/20"
+                  >
                     <div>
                       <span className="font-bold text-sm text-gray-900 dark:text-white block">
                         {p.method}
@@ -181,12 +353,15 @@ const Reports: React.FC = () => {
 
             {topProducts.length === 0 ? (
               <div className="py-8 text-center text-gray-400 text-sm">
-                Nenhum produto computado.
+                Nenhum produto computado no período.
               </div>
             ) : (
               <div className="space-y-3">
                 {topProducts.map((p, idx) => (
-                  <div key={p.id} className="flex items-center justify-between p-3 rounded-xl border border-gray-100 dark:border-gray-800 bg-gray-50/50 dark:bg-gray-800/20">
+                  <div
+                    key={p.id}
+                    className="flex items-center justify-between p-3 rounded-xl border border-gray-100 dark:border-gray-800 bg-gray-50/50 dark:bg-gray-800/20"
+                  >
                     <div className="flex items-center gap-2.5">
                       <span className="size-6 rounded-md bg-primary/20 text-primary font-black text-xs flex items-center justify-center">
                         {idx + 1}
@@ -214,10 +389,10 @@ const Reports: React.FC = () => {
         <div className="bg-white dark:bg-surface-dark rounded-2xl border border-gray-200 dark:border-gray-800 overflow-hidden shadow-sm">
           <div className="p-5 border-b border-gray-100 dark:border-gray-800 flex justify-between items-center">
             <h3 className="font-bold text-base text-gray-900 dark:text-white">
-              Histórico Detalhado de Vendas
+              Últimos Pedidos do Período
             </h3>
             <span className="text-xs font-semibold text-gray-400">
-              {recentOrders.length} pedidos listados
+              {recentOrders.length} exibidos (use "Exportar CSV" para baixar todos do período)
             </span>
           </div>
 
@@ -236,17 +411,17 @@ const Reports: React.FC = () => {
                 {recentOrders.length === 0 ? (
                   <tr>
                     <td colSpan={5} className="px-6 py-10 text-center text-gray-400">
-                      Nenhum pedido registrado no sistema.
+                      Nenhum pedido registrado no período selecionado.
                     </td>
                   </tr>
                 ) : (
-                  recentOrders.map(o => (
+                  recentOrders.map((o) => (
                     <tr key={o.id} className="hover:bg-gray-50/50 dark:hover:bg-gray-800/30">
                       <td className="px-6 py-4 font-black text-gray-900 dark:text-white">
                         {o.orderNumber}
                       </td>
                       <td className="px-6 py-4 text-xs text-gray-500">
-                        {new Date(o.orderDate).toLocaleString('pt-BR')}
+                        {new Date(o.orderDate).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' })}
                       </td>
                       <td className="px-6 py-4 text-gray-700 dark:text-gray-300">
                         {o.employeeName}
@@ -266,7 +441,6 @@ const Reports: React.FC = () => {
             </table>
           </div>
         </div>
-
       </div>
     </Layout>
   );

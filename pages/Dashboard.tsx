@@ -1,25 +1,21 @@
 import React, { useState, useEffect } from 'react';
 import Layout from '../components/Layout';
-import { 
-  reportService, 
-  DashboardSummary, 
-  TopProductMetric, 
+import {
+  reportService,
+  DashboardSummary,
+  TopProductMetric,
   RecentOrderSummary,
-  PaymentBreakdown
+  PaymentBreakdown,
 } from '../services/reportService';
-import { 
-  DollarSign, 
-  ShoppingBag, 
-  TrendingUp, 
-  Award, 
-  RefreshCw, 
-  ArrowUpRight, 
-  Calendar, 
-  Clock, 
-  CreditCard,
-  QrCode,
-  Banknote,
-  IceCream
+import {
+  DollarSign,
+  ShoppingBag,
+  TrendingUp,
+  Award,
+  RefreshCw,
+  ArrowUpRight,
+  Calendar,
+  AlertCircle,
 } from 'lucide-react';
 import { NavLink } from 'react-router-dom';
 
@@ -29,28 +25,26 @@ const Dashboard: React.FC = () => {
     todayOrdersCount: 0,
     averageTicket: 0,
     totalProductsSold: 0,
-    monthSalesTotal: 0
+    monthSalesTotal: 0,
   });
   const [topProducts, setTopProducts] = useState<TopProductMetric[]>([]);
   const [recentOrders, setRecentOrders] = useState<RecentOrderSummary[]>([]);
   const [payments, setPayments] = useState<PaymentBreakdown[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const loadDashboardData = async () => {
     try {
       setIsLoading(true);
-      const [sum, top, recent, pay] = await Promise.all([
-        reportService.getDashboardSummary(),
-        reportService.getTopSellingProducts(5),
-        reportService.getRecentOrders(6),
-        reportService.getPaymentBreakdown()
-      ]);
-
-      setSummary(sum);
-      setTopProducts(top);
-      setRecentOrders(recent);
-      setPayments(pay);
+      setErrorMsg(null);
+      const report = await reportService.getSalesReport({ topLimit: 5, recentLimit: 6 });
+      setSummary(report.summary);
+      setTopProducts(report.topProducts);
+      setRecentOrders(report.recentOrders);
+      setPayments(report.paymentBreakdown);
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao carregar métricas do dashboard.';
+      setErrorMsg(msg);
       console.error('Erro ao carregar métricas do dashboard:', err);
     } finally {
       setIsLoading(false);
@@ -94,6 +88,13 @@ const Dashboard: React.FC = () => {
             </NavLink>
           </div>
         </header>
+
+        {errorMsg && (
+          <div className="flex items-center gap-2.5 p-4 rounded-2xl bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-800 text-red-700 dark:text-red-300 text-sm font-bold">
+            <AlertCircle className="size-5 shrink-0" />
+            <span>{errorMsg}</span>
+          </div>
+        )}
 
         {/* Stats Cards Reais */}
         <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 md:gap-5">
@@ -156,7 +157,7 @@ const Dashboard: React.FC = () => {
           <div className="p-6 rounded-3xl bg-white dark:bg-surface-dark border border-gray-200 dark:border-gray-800 shadow-sm flex flex-col justify-between">
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold uppercase tracking-wider text-gray-400">Total no Mês</span>
-              <div className="p-2 rounded-xl bg-purple-100 dark:bg-purple-900/40 text-purple-600 dark:text-purple-300">
+              <div className="p-2 rounded-xl bg-cyan-100 dark:bg-cyan-900/40 text-cyan-600 dark:text-cyan-300">
                 <Calendar className="size-5" />
               </div>
             </div>

@@ -8,6 +8,15 @@ export interface DashboardSummary {
   monthSalesTotal: number;
 }
 
+export interface SalesReportSummary extends DashboardSummary {
+  periodSalesTotal: number;
+  periodOrdersCount: number;
+  periodAverageTicket: number;
+  periodProductsSold: number;
+  startDate: string;
+  endDate: string;
+}
+
 export interface TopProductMetric {
   id: string;
   name: string;
@@ -27,188 +36,176 @@ export interface RecentOrderSummary {
   orderNumber: string;
   orderDate: string;
   total: number;
+  paymentMethod?: string;
+  status?: string;
   employeeName?: string;
   terminalCode?: string;
   itemCount: number;
 }
 
+export interface SalesReportData {
+  summary: SalesReportSummary;
+  topProducts: TopProductMetric[];
+  paymentBreakdown: PaymentBreakdown[];
+  recentOrders: RecentOrderSummary[];
+}
+
+export interface SalesReportParams {
+  startDate?: string;
+  endDate?: string;
+  topLimit?: number;
+  recentLimit?: number;
+}
+
+const PAYMENT_LABELS: Record<string, string> = {
+  DINHEIRO: 'Dinheiro',
+  PIX: 'PIX',
+  CARTAO_DEBITO: 'Cartão de Débito',
+  CARTAO_CREDITO: 'Cartão de Crédito',
+  VALE_REFEICAO: 'Vale Refeição',
+  OUTRO: 'Outro',
+};
+
+interface RpcOrderItem {
+  id?: string;
+  orderNumber?: string;
+  total?: number;
+  paymentMethod?: string;
+  status?: string;
+  createdAt?: string;
+  employeeName?: string;
+  terminalCode?: string;
+  itemCount?: number;
+}
+
+function mapRecentOrder(o: RpcOrderItem): RecentOrderSummary {
+  return {
+    id: String(o.id ?? ''),
+    orderNumber: String(o.orderNumber ?? ''),
+    orderDate: String(o.createdAt ?? ''),
+    total: Number(Number(o.total ?? 0).toFixed(2)),
+    paymentMethod: o.paymentMethod ?? 'OUTRO',
+    status: o.status ?? 'Delivered',
+    employeeName: o.employeeName || 'Operador',
+    terminalCode: o.terminalCode || 'PDV',
+    itemCount: Number(o.itemCount ?? 0),
+  };
+}
+
 export const reportService = {
   /**
-   * Resumo de vendas para os cards superiores do Dashboard
+   * Consulta completa agregada em SQL (fuso America/Sao_Paulo, sem cancelados, desconta troco)
    */
-  async getDashboardSummary(): Promise<DashboardSummary> {
-    const todayStart = new Date();
-    todayStart.setHours(0, 0, 0, 0);
+  async getSalesReport(params?: SalesReportParams): Promise<SalesReportData> {
+    const { data, error } = await supabase.rpc('get_sales_report', {
+      p_start_date: params?.startDate || undefined,
+      p_end_date: params?.endDate || undefined,
+      p_top_limit: params?.topLimit ?? 10,
+      p_recent_limit: params?.recentLimit ?? 25,
+    });
 
-    const monthStart = new Date();
-    monthStart.setDate(1);
-    monthStart.setHours(0, 0, 0, 0);
-
-    // Vendas de hoje
-    const { data: todayOrders, error: todayErr } = await supabase
-      .from('orders')
-      .select('id, total, status')
-      .gte('order_date', todayStart.toISOString());
-
-    if (todayErr) console.error('Erro ao buscar vendas de hoje:', todayErr);
-
-    // Vendas do mês
-    const { data: monthOrders, error: monthErr } = await supabase
-      .from('orders')
-      .select('total')
-      .gte('order_date', monthStart.toISOString());
-
-    if (monthErr) console.error('Erro ao buscar vendas do mês:', monthErr);
-
-    // Itens vendidos hoje
-    const todayIds = (todayOrders || []).map(o => o.id);
-    let totalProductsSold = 0;
-
-    if (todayIds.length > 0) {
-      const { data: items } = await supabase
-        .from('order_items')
-        .select('quantity')
-        .in('order_id', todayIds);
-
-      (items || []).forEach(i => {
-        totalProductsSold += Number(i.quantity || 1);
-      });
+    if (error) {
+      throw new Error(error.message || 'Falha ao carregar relatório de vendas.');
     }
 
-    const todayOrdersCount = (todayOrders || []).length;
-    const todaySalesTotal = (todayOrders || []).reduce((acc, o) => acc + Number(o.total || 0), 0);
-    const monthSalesTotal = (monthOrders || []).reduce((acc, o) => acc + Number(o.total || 0), 0);
-    const averageTicket = todayOrdersCount > 0 ? todaySalesTotal / todayOrdersCount : 0;
+    const payload = (data && typeof data === 'object' ? data : {}) as {
+      summary?: Partial<SalesReportSummary>;
+      topProducts?: Array<{
+        productId?: string;
+        productName?: string;
+        quantitySold?: number;
+        totalRevenue?: number;
+      }>;
+      paymentBreakdown?: Array<{
+        method?: string;
+        count?: number;
+        total?: number;
+        percentage?: number;
+      }>;
+      recentOrders?: RpcOrderItem[];
+    };
+
+    const rawSummary = payload.summary ?? {};
+    const summary: SalesReportSummary = {
+      todaySalesTotal: Number(Number(rawSummary.todaySalesTotal ?? 0).toFixed(2)),
+      todayOrdersCount: Number(rawSummary.todayOrdersCount ?? 0),
+      averageTicket: Number(Number(rawSummary.averageTicket ?? 0).toFixed(2)),
+      totalProductsSold: Number(rawSummary.totalProductsSold ?? 0),
+      monthSalesTotal: Number(Number(rawSummary.monthSalesTotal ?? 0).toFixed(2)),
+      periodSalesTotal: Number(Number(rawSummary.periodSalesTotal ?? 0).toFixed(2)),
+      periodOrdersCount: Number(rawSummary.periodOrdersCount ?? 0),
+      periodAverageTicket: Number(Number(rawSummary.periodAverageTicket ?? 0).toFixed(2)),
+      periodProductsSold: Number(rawSummary.periodProductsSold ?? 0),
+      startDate: String(rawSummary.startDate ?? ''),
+      endDate: String(rawSummary.endDate ?? ''),
+    };
+
+    const topProducts: TopProductMetric[] = Array.isArray(payload.topProducts)
+      ? payload.topProducts.map((item) => ({
+          id: String(item.productId ?? 'unknown'),
+          name: String(item.productName ?? 'Produto Removido'),
+          totalQuantity: Number(item.quantitySold ?? 0),
+          totalRevenue: Number(Number(item.totalRevenue ?? 0).toFixed(2)),
+        }))
+      : [];
+
+    const paymentBreakdown: PaymentBreakdown[] = Array.isArray(payload.paymentBreakdown)
+      ? payload.paymentBreakdown.map((item) => {
+          const code = String(item.method ?? 'OUTRO').toUpperCase();
+          return {
+            method: PAYMENT_LABELS[code] || code,
+            totalAmount: Number(Number(item.total ?? 0).toFixed(2)),
+            count: Number(item.count ?? 0),
+            percentage: Number(item.percentage ?? 0),
+          };
+        })
+      : [];
+
+    const recentOrders: RecentOrderSummary[] = Array.isArray(payload.recentOrders)
+      ? payload.recentOrders.map(mapRecentOrder)
+      : [];
 
     return {
-      todaySalesTotal: Number(todaySalesTotal.toFixed(2)),
-      todayOrdersCount,
-      averageTicket: Number(averageTicket.toFixed(2)),
-      totalProductsSold,
-      monthSalesTotal: Number(monthSalesTotal.toFixed(2))
+      summary,
+      topProducts,
+      paymentBreakdown,
+      recentOrders,
     };
   },
 
   /**
-   * Ranking dos produtos mais vendidos
+   * Exporta todos os pedidos válidos do período (até 5000 linhas) para CSV
    */
+  async getOrdersForExport(startDate?: string, endDate?: string): Promise<RecentOrderSummary[]> {
+    const { data, error } = await supabase.rpc('get_orders_for_export', {
+      p_start_date: startDate || undefined,
+      p_end_date: endDate || undefined,
+    });
+
+    if (error) {
+      throw new Error(error.message || 'Falha ao exportar pedidos do período.');
+    }
+
+    return Array.isArray(data) ? (data as RpcOrderItem[]).map(mapRecentOrder) : [];
+  },
+
+  async getDashboardSummary(): Promise<DashboardSummary> {
+    const report = await this.getSalesReport({ topLimit: 5, recentLimit: 10 });
+    return report.summary;
+  },
+
   async getTopSellingProducts(limit: number = 5): Promise<TopProductMetric[]> {
-    const { data, error } = await supabase
-      .from('order_items')
-      .select(`
-        quantity,
-        subtotal,
-        product_id,
-        products(name)
-      `);
-
-    if (error || !data) {
-      console.error('Erro ao buscar top produtos:', error);
-      return [];
-    }
-
-    const map = new Map<string, { name: string; qty: number; rev: number }>();
-
-    data.forEach((item: any) => {
-      const pid = item.product_id;
-      const pName = item.products?.name || 'Produto';
-      const qty = Number(item.quantity || 1);
-      const sub = Number(item.subtotal || 0);
-
-      if (!map.has(pid)) {
-        map.set(pid, { name: pName, qty: 0, rev: 0 });
-      }
-      const cur = map.get(pid)!;
-      cur.qty += qty;
-      cur.rev += sub;
-    });
-
-    const list: TopProductMetric[] = Array.from(map.entries()).map(([id, val]) => ({
-      id,
-      name: val.name,
-      totalQuantity: val.qty,
-      totalRevenue: Number(val.rev.toFixed(2))
-    }));
-
-    return list.sort((a, b) => b.totalQuantity - a.totalQuantity).slice(0, limit);
+    const report = await this.getSalesReport({ topLimit: limit, recentLimit: 1 });
+    return report.topProducts;
   },
 
-  /**
-   * Distribuição de faturamento por método de pagamento
-   */
   async getPaymentBreakdown(): Promise<PaymentBreakdown[]> {
-    const { data, error } = await supabase
-      .from('order_payments')
-      .select('payment_method, amount');
-
-    if (error || !data) {
-      console.error('Erro ao buscar formas de pagamento:', error);
-      return [];
-    }
-
-    const map = new Map<string, { total: number; count: number }>();
-    let grandTotal = 0;
-
-    data.forEach(p => {
-      const m = p.payment_method;
-      const amt = Number(p.amount || 0);
-      grandTotal += amt;
-
-      if (!map.has(m)) {
-        map.set(m, { total: 0, count: 0 });
-      }
-      const cur = map.get(m)!;
-      cur.total += amt;
-      cur.count += 1;
-    });
-
-    const labels: Record<string, string> = {
-      'DINHEIRO': 'Dinheiro',
-      'PIX': 'PIX',
-      'CARTAO_DEBITO': 'Cartão de Débito',
-      'CARTAO_CREDITO': 'Cartão de Crédito',
-      'VALE_REFEICAO': 'Vale Refeição'
-    };
-
-    return Array.from(map.entries()).map(([method, val]) => ({
-      method: labels[method] || method,
-      totalAmount: Number(val.total.toFixed(2)),
-      count: val.count,
-      percentage: grandTotal > 0 ? Number(((val.total / grandTotal) * 100).toFixed(1)) : 0
-    }));
+    const report = await this.getSalesReport({ topLimit: 1, recentLimit: 1 });
+    return report.paymentBreakdown;
   },
 
-  /**
-   * Últimos pedidos finalizados
-   */
   async getRecentOrders(limit: number = 10): Promise<RecentOrderSummary[]> {
-    const { data, error } = await supabase
-      .from('orders')
-      .select(`
-        id,
-        order_number,
-        order_date,
-        total,
-        employees(name),
-        terminals(code),
-        order_items(count)
-      `)
-      .order('order_date', { ascending: false })
-      .limit(limit);
-
-    if (error || !data) {
-      console.error('Erro ao buscar pedidos recentes:', error);
-      return [];
-    }
-
-    return data.map((o: any) => ({
-      id: o.id,
-      orderNumber: o.order_number,
-      orderDate: o.order_date,
-      total: Number(o.total || 0),
-      employeeName: o.employees?.name || 'Operador',
-      terminalCode: o.terminals?.code || 'PDV',
-      itemCount: o.order_items?.[0]?.count || 1
-    }));
-  }
+    const report = await this.getSalesReport({ topLimit: 1, recentLimit: limit });
+    return report.recentOrders;
+  },
 };

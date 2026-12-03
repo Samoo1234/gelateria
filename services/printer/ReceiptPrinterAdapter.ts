@@ -4,9 +4,11 @@ export interface ReceiptData {
   storeName?: string;
   storeAddress?: string;
   storeCnpj?: string;
+  orderId?: string;
   orderNumber: string;
   createdAt: string;
   operatorName?: string;
+  employeeId?: string | null;
   terminalCode?: string;
   items: {
     name: string;
@@ -37,12 +39,27 @@ export interface ReceiptPrinterAdapter {
   printReceipt(data: ReceiptData, widthMm?: 58 | 80): Promise<boolean>;
 }
 
+function escapeHtml(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function formatMoney(value: unknown): string {
+  const num = Number(value ?? 0);
+  return (Number.isFinite(num) ? num : 0).toFixed(2).replace('.', ',');
+}
+
 export class BrowserPrintAdapter implements ReceiptPrinterAdapter {
   async printReceipt(data: ReceiptData, widthMm: 58 | 80 = 80): Promise<boolean> {
+    let printIframe: HTMLIFrameElement | null = null;
     try {
       const receiptHtml = this.generateReceiptHtml(data, widthMm);
 
-      const printIframe = document.createElement('iframe');
+      printIframe = document.createElement('iframe');
       printIframe.style.position = 'fixed';
       printIframe.style.right = '0';
       printIframe.style.bottom = '0';
@@ -52,33 +69,70 @@ export class BrowserPrintAdapter implements ReceiptPrinterAdapter {
 
       document.body.appendChild(printIframe);
 
-      const frameDoc = printIframe.contentWindow?.document;
-      if (!frameDoc) return false;
+      const frameWin = printIframe.contentWindow;
+      const frameDoc = frameWin?.document;
+      if (!frameWin || !frameDoc) {
+        if (printIframe.parentNode) {
+          printIframe.parentNode.removeChild(printIframe);
+        }
+        return false;
+      }
 
       frameDoc.open();
       frameDoc.write(receiptHtml);
       frameDoc.close();
 
-      setTimeout(() => {
-        printIframe.contentWindow?.focus();
-        printIframe.contentWindow?.print();
-        setTimeout(() => {
-          document.body.removeChild(printIframe);
-        }, 1000);
-      }, 300);
+      await new Promise<void>((resolve) => {
+        let cleaned = false;
+        let fallbackTimer: number | undefined;
+        let startTimer: number | undefined;
+
+        const cleanup = () => {
+          if (cleaned) return;
+          cleaned = true;
+          if (startTimer !== undefined) window.clearTimeout(startTimer);
+          if (fallbackTimer !== undefined) window.clearTimeout(fallbackTimer);
+          try {
+            frameWin.removeEventListener('afterprint', cleanup);
+          } catch {}
+          if (printIframe && printIframe.parentNode) {
+            printIframe.parentNode.removeChild(printIframe);
+          }
+          resolve();
+        };
+
+        try {
+          frameWin.addEventListener('afterprint', cleanup, { once: true });
+        } catch {}
+
+        fallbackTimer = window.setTimeout(cleanup, 4000);
+        startTimer = window.setTimeout(() => {
+          try {
+            frameWin.focus();
+            frameWin.print();
+          } catch (printErr) {
+            console.error('Erro ao disparar diálogo de impressão:', printErr);
+            cleanup();
+          }
+        }, 250);
+      });
 
       if (data.isReprint) {
         await auditService.recordAuditLog(
           'RECEIPT_REPRINT',
           'orders',
-          data.orderNumber,
-          { order_number: data.orderNumber, width: `${widthMm}mm` }
+          data.orderId || data.orderNumber,
+          { order_number: data.orderNumber, width: `${widthMm}mm` },
+          data.employeeId || null
         );
       }
 
       return true;
     } catch (err) {
       console.error('Falha ao imprimir comprovante:', err);
+      if (printIframe && printIframe.parentNode) {
+        printIframe.parentNode.removeChild(printIframe);
+      }
       return false;
     }
   }
@@ -87,42 +141,78 @@ export class BrowserPrintAdapter implements ReceiptPrinterAdapter {
     const pageWidth = widthMm === 58 ? '48mm' : '72mm';
     const fontScale = widthMm === 58 ? '10px' : '12px';
 
-    const itemsHtml = data.items.map(item => {
-      let detail = '';
-      if (item.saleType === 'WEIGHT') {
-        detail = `<div class="sub-line">Líq: ${(item.netWeight || 0).toFixed(3)}kg (Bruto: ${(item.grossWeight || 0).toFixed(3)}kg / Tara: ${(item.tareWeight || 0).toFixed(3)}kg) x R$ ${item.unitPrice.toFixed(2)}/kg</div>`;
-      } else if (item.saleType === 'SCOOP' && item.flavors && item.flavors.length > 0) {
-        detail = `<div class="sub-line">Sabores: ${item.flavors.join(', ')}</div>`;
-      }
+    const itemsHtml = data.items
+      .map((item) => {
+        const subLines: string[] = [];
 
-      return `
-        <div class="item-row">
-          <div class="item-name">${item.quantity}x ${item.name}</div>
-          <div class="item-price">R$ ${item.subtotal.toFixed(2).replace('.', ',')}</div>
-        </div>
-        ${detail}
-      `;
-    }).join('');
+        if (item.saleType === 'WEIGHT') {
+          subLines.push(
+            `<div class="sub-line">Líq: ${Number(item.netWeight || 0).toFixed(3)}kg (Bruto: ${Number(item.grossWeight || 0).toFixed(3)}kg / Tara: ${Number(item.tareWeight || 0).toFixed(3)}kg) x R$ ${formatMoney(item.unitPrice)}/kg</div>`
+          );
+        }
 
-    const paymentsHtml = data.payments.map(p => `
-      <div class="summary-row">
-        <span>${p.method}:</span>
-        <span>R$ ${p.amount.toFixed(2).replace('.', ',')}</span>
-      </div>
-      ${p.change && p.change > 0 ? `
-        <div class="summary-row">
-          <span>Troco:</span>
-          <span>R$ ${p.change.toFixed(2).replace('.', ',')}</span>
-        </div>
-      ` : ''}
-    `).join('');
+        if (item.containerName && !item.name.includes(item.containerName)) {
+          subLines.push(`<div class="sub-line">Recipiente: ${escapeHtml(item.containerName)}</div>`);
+        }
+
+        if (item.saleType === 'SCOOP' && item.flavors && item.flavors.length > 0) {
+          subLines.push(
+            `<div class="sub-line">Sabores: ${item.flavors.map((f) => escapeHtml(f)).join(', ')}</div>`
+          );
+        }
+
+        if (item.toppings && item.toppings.length > 0) {
+          subLines.push(
+            `<div class="sub-line">Adicionais: ${item.toppings.map((t) => escapeHtml(t)).join(', ')}</div>`
+          );
+        }
+
+        if (item.notes && item.notes.trim() !== '') {
+          subLines.push(`<div class="sub-line">Obs: ${escapeHtml(item.notes.trim())}</div>`);
+        }
+
+        return `
+          <div class="item-row">
+            <div class="item-name">${Number(item.quantity || 1)}x ${escapeHtml(item.name)}</div>
+            <div class="item-price">R$ ${formatMoney(item.subtotal)}</div>
+          </div>
+          ${subLines.join('')}
+        `;
+      })
+      .join('');
+
+    const paymentsHtml = data.payments
+      .map(
+        (p) => `
+          <div class="summary-row">
+            <span>${escapeHtml(p.method)}:</span>
+            <span>R$ ${formatMoney(p.amount)}</span>
+          </div>
+          ${
+            p.change && Number(p.change) > 0
+              ? `
+            <div class="summary-row">
+              <span>Troco:</span>
+              <span>R$ ${formatMoney(p.change)}</span>
+            </div>
+          `
+              : ''
+          }
+        `
+      )
+      .join('');
+
+    const parsedDate = new Date(data.createdAt);
+    const formattedDate = Number.isNaN(parsedDate.getTime())
+      ? escapeHtml(data.createdAt)
+      : escapeHtml(parsedDate.toLocaleString('pt-BR'));
 
     return `
       <!DOCTYPE html>
       <html>
       <head>
         <meta charset="utf-8">
-        <title>Comprovante - ${data.orderNumber}</title>
+        <title>Comprovante - ${escapeHtml(data.orderNumber)}</title>
         <style>
           @page {
             margin: 0;
@@ -143,8 +233,8 @@ export class BrowserPrintAdapter implements ReceiptPrinterAdapter {
           .title { font-size: 1.2em; margin-bottom: 2px; }
           .divider { border-top: 1px dashed #000; margin: 4px 0; }
           .item-row { display: flex; justify-content: space-between; margin-top: 2px; }
-          .item-name { flex: 1; word-break: break-all; }
-          .item-price { text-align: right; min-width: 50px; font-weight: bold; }
+          .item-name { flex: 1; word-break: break-word; padding-right: 4px; }
+          .item-price { text-align: right; min-width: 55px; font-weight: bold; }
           .sub-line { font-size: 0.85em; color: #333; margin-left: 8px; }
           .summary-row { display: flex; justify-content: space-between; margin: 2px 0; }
           .total-row { display: flex; justify-content: space-between; font-size: 1.25em; font-weight: bold; margin: 4px 0; }
@@ -152,43 +242,48 @@ export class BrowserPrintAdapter implements ReceiptPrinterAdapter {
         </style>
       </head>
       <body>
-        <div class="center bold title">${data.storeName || 'GELATO MANAGER'}</div>
-        <div class="center">${data.storeAddress || 'Balcão de Atendimento'}</div>
+        <div class="center bold title">${escapeHtml(data.storeName || 'GELATO MANAGER')}</div>
+        <div class="center">${escapeHtml(data.storeAddress || 'Balcão de Atendimento')}</div>
+        ${data.storeCnpj ? `<div class="center">CNPJ: ${escapeHtml(data.storeCnpj)}</div>` : ''}
         <div class="center bold">*** COMPROVANTE NÃO FISCAL ***</div>
-        
+
         ${data.isReprint ? '<div class="reprint-badge">*** REIMPRESSÃO DE COMPROVANTE ***</div>' : ''}
-        
+
         <div class="divider"></div>
-        <div><strong>Pedido:</strong> ${data.orderNumber}</div>
-        <div><strong>Data:</strong> ${new Date(data.createdAt).toLocaleString('pt-BR')}</div>
-        ${data.operatorName ? `<div><strong>Operador:</strong> ${data.operatorName}</div>` : ''}
-        ${data.terminalCode ? `<div><strong>Terminal:</strong> ${data.terminalCode}</div>` : ''}
-        
+        <div><strong>Pedido:</strong> ${escapeHtml(data.orderNumber)}</div>
+        <div><strong>Data:</strong> ${formattedDate}</div>
+        ${data.operatorName ? `<div><strong>Operador:</strong> ${escapeHtml(data.operatorName)}</div>` : ''}
+        ${data.terminalCode ? `<div><strong>Terminal:</strong> ${escapeHtml(data.terminalCode)}</div>` : ''}
+
         <div class="divider"></div>
         <div class="bold center">ITENS DO PEDIDO</div>
         <div class="divider"></div>
         ${itemsHtml}
-        
+
         <div class="divider"></div>
         <div class="summary-row">
           <span>Subtotal:</span>
-          <span>R$ ${data.subtotal.toFixed(2).replace('.', ',')}</span>
+          <span>R$ ${formatMoney(data.subtotal)}</span>
         </div>
-        ${data.discount > 0 ? `
+        ${
+          Number(data.discount) > 0
+            ? `
           <div class="summary-row">
             <span>Desconto:</span>
-            <span>- R$ ${data.discount.toFixed(2).replace('.', ',')}</span>
+            <span>- R$ ${formatMoney(data.discount)}</span>
           </div>
-        ` : ''}
+        `
+            : ''
+        }
         <div class="total-row">
           <span>TOTAL:</span>
-          <span>R$ ${data.total.toFixed(2).replace('.', ',')}</span>
+          <span>R$ ${formatMoney(data.total)}</span>
         </div>
-        
+
         <div class="divider"></div>
         <div class="bold center">PAGAMENTO</div>
         ${paymentsHtml}
-        
+
         <div class="divider"></div>
         <div class="center" style="font-size: 0.85em; margin-top: 6px;">
           Obrigado pela preferência!<br>

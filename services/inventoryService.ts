@@ -23,7 +23,7 @@ export interface InventoryStats {
 
 export const inventoryService = {
   /**
-   * Obtém os indicadores de estoque calculados com base no banco real
+   * Obtém os indicadores de estoque calculados com base no banco real.
    */
   async getInventoryStats(): Promise<InventoryStats> {
     const { data: ingredients, error } = await supabase
@@ -41,7 +41,7 @@ export const inventoryService = {
     let inStockItems = 0;
     let lowStockCount = 0;
 
-    items.forEach(item => {
+    items.forEach((item) => {
       const stock = Number(item.current_stock || 0);
       const min = Number(item.min_stock || 0);
       const cost = Number(item.cost_per_unit || 0);
@@ -55,12 +55,12 @@ export const inventoryService = {
       totalItems: items.length,
       inStockItems,
       lowStockCount,
-      totalStockValue: Number(totalStockValue.toFixed(2))
+      totalStockValue: Number(totalStockValue.toFixed(2)),
     };
   },
 
   /**
-   * Consulta a view oficial v_low_stock_ingredients
+   * Consulta a view oficial v_low_stock_ingredients.
    */
   async getLowStockIngredients(): Promise<LowStockIngredient[]> {
     const { data, error } = await supabase
@@ -69,7 +69,7 @@ export const inventoryService = {
 
     if (error) {
       console.error('Erro ao buscar ingredientes com baixo estoque:', error);
-      return [];
+      throw error;
     }
 
     return (data || []).map((item: any) => ({
@@ -79,82 +79,40 @@ export const inventoryService = {
       min_stock: Number(item.min_stock || 0),
       unit: item.unit,
       cost_per_unit: Number(item.cost_per_unit || 0),
-      deficit: Math.max(0, Number((item.min_stock - item.current_stock).toFixed(3)))
+      deficit: Math.max(0, Number((item.min_stock - item.current_stock).toFixed(3))),
     }));
   },
 
   /**
-   * Registra uma movimentação de estoque (entrada, saída, perda, ajuste)
+   * Registra uma movimentação de estoque atomicamente via RPC no PostgreSQL.
    */
   async recordMovement(
     ingredientId: string,
-    movementType: 'IN' | 'OUT' | 'LOSS' | 'ADJUST',
+    movementType: 'IN' | 'OUT' | 'LOSS' | 'ADJUST' | 'ADJUSTMENT',
     quantity: number,
     unit: string,
     reason?: string,
     notes?: string
   ): Promise<InventoryMovementRow> {
-    // 1. Busca custo unitário atual do ingrediente
-    const { data: ing, error: ingErr } = await supabase
-      .from('ingredients')
-      .select('cost_per_unit, current_stock')
-      .eq('id', ingredientId)
-      .single();
+    const { data, error } = await supabase.rpc('record_inventory_movement', {
+      p_ingredient_id: ingredientId,
+      p_movement_type: movementType,
+      p_quantity: Number(quantity.toFixed(3)),
+      p_unit: unit || undefined,
+      p_reason: reason?.trim() || undefined,
+      p_notes: notes?.trim() || undefined,
+    });
 
-    if (ingErr || !ing) {
-      throw new Error('Ingrediente não encontrado.');
+    if (error) {
+      console.error('Erro na RPC record_inventory_movement:', error);
+      throw new Error(error.message || 'Falha ao registrar movimentação de estoque.');
     }
 
-    const costPerUnit = Number(ing.cost_per_unit || 0);
-    const totalCost = Number((costPerUnit * quantity).toFixed(2));
-
-    // 2. Registra a movimentação
-    const { data: movement, error: movErr } = await supabase
-      .from('inventory_movements')
-      .insert({
-        ingredient_id: ingredientId,
-        movement_type: movementType,
-        quantity: Number(quantity.toFixed(3)),
-        unit,
-        cost_per_unit: costPerUnit,
-        total_cost: totalCost,
-        reason: reason || null,
-        notes: notes || null,
-        movement_date: new Date().toISOString()
-      })
-      .select()
-      .single();
-
-    if (movErr) {
-      console.error('Erro ao inserir movimentação de estoque:', movErr);
-      throw movErr;
-    }
-
-    // 3. Atualiza o estoque atual do ingrediente
-    const currentStock = Number(ing.current_stock || 0);
-    let newStock = currentStock;
-
-    if (movementType === 'IN') {
-      newStock += quantity;
-    } else if (movementType === 'OUT' || movementType === 'LOSS') {
-      newStock = Math.max(0, currentStock - quantity);
-    } else if (movementType === 'ADJUST') {
-      newStock = quantity; // ajusta diretamente para o novo saldo
-    }
-
-    await supabase
-      .from('ingredients')
-      .update({
-        current_stock: Number(newStock.toFixed(3)),
-        last_updated: new Date().toISOString()
-      })
-      .eq('id', ingredientId);
-
-    return movement;
+    return data as unknown as InventoryMovementRow;
   },
 
   /**
-   * Busca as movimentações recentes de estoque
+   * Busca as movimentações recentes de estoque.
    */
   async getRecentMovements(limit: number = 20) {
     const { data, error } = await supabase
@@ -173,7 +131,7 @@ export const inventoryService = {
 
     return (data || []).map((m: any) => ({
       ...m,
-      ingredient_name: m.ingredients?.name || 'Ingrediente Desconhecido'
+      ingredient_name: m.ingredients?.name || 'Ingrediente Desconhecido',
     }));
-  }
+  },
 };

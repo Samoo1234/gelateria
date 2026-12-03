@@ -15,4 +15,5 @@ export interface ScaleAdapter {
   disconnect(): Promise<void>;
   readWeight(): Promise<ScaleReading>;
   onWeightChange?(callback: (reading: ScaleReading) => void): () => void;
+  onStatusChange?(callback: (status: ScaleStatus) => void): () => void;
 }

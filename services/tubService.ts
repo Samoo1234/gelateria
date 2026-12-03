@@ -10,16 +10,22 @@ export interface TubWithFlavor extends TubRow {
 
 export const tubService = {
   /**
-   * Lista todas as cubas ativas no balcão expositor (status = 'active' ou 'in_use')
+   * Lista todas as cubas ativas (por padrão AVAILABLE, IN_USE, LOW).
    */
-  async getActiveTubs(): Promise<TubWithFlavor[]> {
-    const { data, error } = await supabase
+  async getActiveTubs(includeClosed: boolean = false): Promise<TubWithFlavor[]> {
+    let query = supabase
       .from('tubs')
       .select(`
         *,
         products:flavor_product_id(name)
       `)
       .order('created_at', { ascending: false });
+
+    if (!includeClosed) {
+      query = query.in('status', ['AVAILABLE', 'IN_USE', 'LOW']);
+    }
+
+    const { data, error } = await query;
 
     if (error) {
       console.error('Erro ao buscar cubas ativas:', error);
@@ -28,27 +34,28 @@ export const tubService = {
 
     return (data || []).map((t: any) => ({
       ...t,
-      product_name: t.products?.name || 'Sabor não vinculado'
+      product_name: t.products?.name || 'Sabor não vinculado',
     }));
   },
 
   /**
-   * Abre / registra uma nova cuba no balcão
+   * Abre / registra uma nova cuba no balcão com status padronizado em MAIÚSCULAS.
    */
   async registerTub(
     flavorProductId: string,
     code: string,
     capacityKg: number = 5.0
   ): Promise<TubRow> {
+    const safeCapacity = Number(capacityKg.toFixed(3));
     const { data, error } = await supabase
       .from('tubs')
       .insert({
         flavor_product_id: flavorProductId,
         code,
-        capacity_kg: Number(capacityKg.toFixed(3)),
-        current_weight_kg: Number(capacityKg.toFixed(3)),
-        status: 'in_use',
-        qr_code: `TUB-${code}`
+        capacity_kg: safeCapacity,
+        current_weight_kg: safeCapacity,
+        status: 'IN_USE',
+        qr_code: `TUB-${code}`,
       })
       .select()
       .single();
@@ -62,16 +69,31 @@ export const tubService = {
   },
 
   /**
-   * Atualiza peso restante na cuba
+   * Atualiza peso restante na cuba usando os status oficiais do CHECK constraint.
    */
   async updateTubWeight(tubId: string, currentWeightKg: number): Promise<TubRow> {
-    const status = currentWeightKg <= 0.1 ? 'empty' : 'in_use';
+    const safeWeight = Math.max(0, Number(currentWeightKg.toFixed(3)));
+    const { data: currentTub, error: fetchError } = await supabase
+      .from('tubs')
+      .select('capacity_kg')
+      .eq('id', tubId)
+      .single();
+
+    if (fetchError) {
+      console.error('Erro ao buscar capacidade da cuba:', fetchError);
+      throw fetchError;
+    }
+
+    const capacity = Number(currentTub?.capacity_kg || 5.0);
+    const status =
+      safeWeight <= 0.05 ? 'EMPTY' : safeWeight <= capacity * 0.2 ? 'LOW' : 'IN_USE';
+
     const { data, error } = await supabase
       .from('tubs')
       .update({
-        current_weight_kg: Number(currentWeightKg.toFixed(3)),
+        current_weight_kg: safeWeight,
         status,
-        updated_at: new Date().toISOString()
+        updated_at: new Date().toISOString(),
       })
       .eq('id', tubId)
       .select()
@@ -86,46 +108,39 @@ export const tubService = {
   },
 
   /**
-   * Encerra a cuba como vazia
+   * Encerra a cuba atomicamente via reconcile_tub (gera registro de reconciliação, perda e auditoria).
    */
-  async closeTub(tubId: string): Promise<TubRow> {
-    const { data, error } = await supabase
-      .from('tubs')
-      .update({
-        status: 'empty',
-        current_weight_kg: 0,
-        updated_at: new Date().toISOString()
-      })
-      .eq('id', tubId)
-      .select()
-      .single();
-
-    if (error) {
-      console.error('Erro ao encerrar cuba:', error);
-      throw error;
-    }
-
-    return data;
+  async closeTub(
+    tubId: string,
+    employeeId?: string | null,
+    terminalId?: string | null,
+    reason?: string
+  ) {
+    return this.reconcileTub(
+      tubId,
+      0,
+      employeeId ?? null,
+      terminalId ?? null,
+      reason || 'Encerramento manual de cuba vazia'
+    );
   },
 
   /**
-   * Reconcilia a cuba com o peso físico real medido na balança (Etapa 5).
-   * Executa RPC atômica que compara peso estimado vs real, registra diferença
-   * e, se houver perda física, lança em stock_losses e audit_logs.
+   * Reconcilia a cuba com o peso físico real medido na balança.
    */
   async reconcileTub(
     tubId: string,
     physicalWeightKg: number,
-    employeeId: string,
-    terminalId: string,
+    employeeId?: string | null,
+    terminalId?: string | null,
     reason?: string
   ) {
     const { data, error } = await supabase.rpc('reconcile_tub', {
       p_tub_id: tubId,
       p_physical_weight_kg: Number(physicalWeightKg.toFixed(3)),
-      p_employee_id: employeeId,
-      p_terminal_id: terminalId,
-      p_reason: reason || 'Aferição periódica de estoque em balcão'
+      p_employee_id: employeeId || undefined,
+      p_terminal_id: terminalId || undefined,
+      p_reason: reason?.trim() || 'Aferição periódica de estoque em balcão',
     });
 
     if (error) {
@@ -137,7 +152,7 @@ export const tubService = {
   },
 
   /**
-   * Consulta histórico de reconciliações de cubas
+   * Consulta histórico de reconciliações de cubas.
    */
   async getReconciliations(limit: number = 20) {
     const { data, error } = await supabase
@@ -152,9 +167,9 @@ export const tubService = {
 
     if (error) {
       console.error('Erro ao buscar reconciliações:', error);
-      return [];
+      throw error;
     }
 
     return data || [];
-  }
+  },
 };

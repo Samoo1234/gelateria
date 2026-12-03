@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { productionService, ProductionBatchRow } from '../services/productionService';
 import { useAuth } from '../contexts/AuthContext';
 
@@ -16,39 +16,49 @@ const CompleteBatchModal: React.FC<CompleteBatchModalProps> = ({
   onCompleted,
 }) => {
   const { user } = useAuth();
+  const hasLinkedProduct = Boolean(batch?.product_id || batch?.recipes?.product_id);
+
   const [producedQuantity, setProducedQuantity] = useState<number>(batch?.planned_quantity || 5);
   const [lossQuantity, setLossQuantity] = useState<number>(0);
-  const [tubsCount, setTubsCount] = useState<number>(1);
+  const [tubsCount, setTubsCount] = useState<number>(hasLinkedProduct ? 1 : 0);
   const [notes, setNotes] = useState<string>('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  React.useEffect(() => {
-    if (batch) {
-      setProducedQuantity(Number(batch.planned_quantity || 5));
+  useEffect(() => {
+    if (isOpen && batch) {
+      const plannedQty = Number(batch.planned_quantity || 5);
+      const canCreateTubs = Boolean(batch.product_id || batch.recipes?.product_id);
+      setProducedQuantity(plannedQty);
       setLossQuantity(0);
-      setTubsCount(Math.max(1, Math.round(Number(batch.planned_quantity || 5) / 5)));
+      setTubsCount(canCreateTubs ? Math.max(1, Math.round(plannedQty / 5)) : 0);
+      setNotes('');
+      setError(null);
     }
-  }, [batch]);
+  }, [isOpen, batch]);
 
   if (!isOpen || !batch) return null;
 
   const planned = Number(batch.planned_quantity || 1);
-  const efficiency = planned > 0 ? ((producedQuantity / planned) * 100).toFixed(1) : '100';
-  const weightPerTub = tubsCount > 0 ? (producedQuantity / tubsCount).toFixed(2) : '0';
+  const safeProduced = Number.isFinite(producedQuantity) ? producedQuantity : 0;
+  const safeLoss = Number.isFinite(lossQuantity) ? lossQuantity : 0;
+  const safeTubs = hasLinkedProduct && Number.isFinite(tubsCount) ? Math.max(0, tubsCount) : 0;
+
+  const efficiency = planned > 0 ? ((safeProduced / planned) * 100).toFixed(1) : '100';
+  const weightPerTub = safeTubs > 0 ? (safeProduced / safeTubs).toFixed(2) : '0';
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (producedQuantity <= 0) {
+    if (!Number.isFinite(safeProduced) || safeProduced <= 0) {
       setError('A quantidade produzida deve ser maior que zero.');
       return;
     }
-    if (lossQuantity < 0) {
+    if (!Number.isFinite(safeLoss) || safeLoss < 0) {
       setError('A perda não pode ser negativa.');
       return;
     }
-    if (tubsCount <= 0) {
-      setError('Informe pelo menos 1 cuba para receber o gelato.');
+    if (safeTubs < 0 || safeTubs > 20) {
+      setError('A quantidade de cubas deve estar entre 0 e 20.');
       return;
     }
 
@@ -59,12 +69,12 @@ const CompleteBatchModal: React.FC<CompleteBatchModalProps> = ({
         batchId: batch.id,
         batchCode: batch.batch_code,
         recipeId: batch.recipe_id,
-        productId: batch.product_id || (batch as any).recipes?.product_id,
-        producedQuantity,
-        lossQuantity,
-        employeeId: user?.id || '00000000-0000-0000-0000-000000000000',
-        tubsCount,
-        notes: notes || `Produção concluída por ${user?.name || 'Operador'}`,
+        productId: batch.product_id || batch.recipes?.product_id || null,
+        producedQuantity: safeProduced,
+        lossQuantity: safeLoss,
+        employeeId: user?.id || null,
+        tubsCount: hasLinkedProduct ? safeTubs : 0,
+        notes: notes.trim() || `Produção concluída por ${user?.name || 'Operador'}`,
       });
 
       onCompleted();
@@ -77,7 +87,11 @@ const CompleteBatchModal: React.FC<CompleteBatchModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-fade-in">
+    <div
+      role="dialog"
+      aria-modal="true"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-fade-in"
+    >
       <div className="relative w-full max-w-xl rounded-3xl bg-white dark:bg-surface-dark border border-gray-200 dark:border-white/10 p-6 sm:p-8 shadow-2xl">
         <div className="flex items-center justify-between pb-4 border-b border-gray-100 dark:border-white/5">
           <div className="flex items-center gap-3">
@@ -94,8 +108,10 @@ const CompleteBatchModal: React.FC<CompleteBatchModalProps> = ({
             </div>
           </div>
           <button
+            type="button"
             onClick={onClose}
-            className="size-8 rounded-full flex items-center justify-center text-gray-400 hover:text-gray-600 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-white/5 transition-colors"
+            disabled={loading}
+            className="size-8 rounded-full flex items-center justify-center text-gray-400 hover:text-gray-600 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-white/5 transition-colors disabled:opacity-40"
           >
             <span className="material-symbols-outlined text-lg">close</span>
           </button>
@@ -112,7 +128,9 @@ const CompleteBatchModal: React.FC<CompleteBatchModalProps> = ({
           {/* Métricas de Pesagem */}
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
             <div className="p-3 rounded-2xl bg-gray-50 dark:bg-black/20 border border-gray-200 dark:border-white/10">
-              <span className="text-[11px] text-gray-500 font-semibold block">Volume Planejado</span>
+              <span className="text-[11px] text-gray-500 font-semibold block">
+                Volume Planejado
+              </span>
               <span className="text-lg font-black text-gray-700 dark:text-gray-300 font-mono">
                 {planned} kg
               </span>
@@ -128,9 +146,11 @@ const CompleteBatchModal: React.FC<CompleteBatchModalProps> = ({
             </div>
 
             <div className="col-span-2 sm:col-span-1 p-3 rounded-2xl bg-gray-50 dark:bg-black/20 border border-gray-200 dark:border-white/10">
-              <span className="text-[11px] text-gray-500 font-semibold block">Peso Médio / Cuba</span>
+              <span className="text-[11px] text-gray-500 font-semibold block">
+                Peso Médio / Cuba
+              </span>
               <span className="text-lg font-black text-gray-900 dark:text-white font-mono">
-                {weightPerTub} kg
+                {safeTubs > 0 ? `${weightPerTub} kg` : '—'}
               </span>
             </div>
           </div>
@@ -146,8 +166,11 @@ const CompleteBatchModal: React.FC<CompleteBatchModalProps> = ({
                   type="number"
                   step="0.05"
                   min="0.1"
-                  value={producedQuantity}
-                  onChange={(e) => setProducedQuantity(Number(e.target.value))}
+                  value={Number.isFinite(producedQuantity) ? producedQuantity : ''}
+                  onChange={(e) => {
+                    const v = parseFloat(e.target.value);
+                    setProducedQuantity(Number.isFinite(v) ? v : 0);
+                  }}
                   className="w-full h-11 pl-3 pr-10 rounded-xl bg-gray-50 dark:bg-black/20 border border-gray-200 dark:border-white/10 text-sm font-bold text-gray-900 dark:text-white focus:ring-2 focus:ring-primary outline-none"
                   required
                 />
@@ -164,8 +187,11 @@ const CompleteBatchModal: React.FC<CompleteBatchModalProps> = ({
                   type="number"
                   step="0.01"
                   min="0"
-                  value={lossQuantity}
-                  onChange={(e) => setLossQuantity(Number(e.target.value))}
+                  value={Number.isFinite(lossQuantity) ? lossQuantity : ''}
+                  onChange={(e) => {
+                    const v = parseFloat(e.target.value);
+                    setLossQuantity(Number.isFinite(v) ? Math.max(0, v) : 0);
+                  }}
                   className="w-full h-11 pl-3 pr-10 rounded-xl bg-gray-50 dark:bg-black/20 border border-gray-200 dark:border-white/10 text-sm font-bold text-gray-900 dark:text-white focus:ring-2 focus:ring-primary outline-none"
                 />
                 <span className="absolute right-3 top-3 text-xs font-bold text-gray-400">KG</span>
@@ -174,34 +200,50 @@ const CompleteBatchModal: React.FC<CompleteBatchModalProps> = ({
           </div>
 
           {/* Geração de Cubas */}
-          <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/20">
-            <div className="flex items-center gap-2 mb-2">
-              <span className="material-symbols-outlined text-amber-600 dark:text-amber-400 text-lg">
-                shelves
-              </span>
-              <h4 className="text-xs font-bold text-gray-900 dark:text-white">
-                Entrada Automática em Estoque (Cubas)
-              </h4>
-            </div>
+          {hasLinkedProduct ? (
+            <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/20">
+              <div className="flex items-center gap-2 mb-2">
+                <span className="material-symbols-outlined text-amber-600 dark:text-amber-400 text-lg">
+                  shelves
+                </span>
+                <h4 className="text-xs font-bold text-gray-900 dark:text-white">
+                  Entrada Automática em Estoque (Cubas)
+                </h4>
+              </div>
 
-            <p className="text-xs text-gray-600 dark:text-gray-400 mb-3">
-              Informe quantas cubas serão geradas e armazenadas na câmara fria:
-            </p>
+              <p className="text-xs text-gray-600 dark:text-gray-400 mb-3">
+                Informe quantas cubas serão geradas e armazenadas na câmara fria (0 para não gerar
+                cubas):
+              </p>
 
-            <div className="flex items-center gap-3">
-              <input
-                type="number"
-                min="1"
-                max="20"
-                value={tubsCount}
-                onChange={(e) => setTubsCount(Math.max(1, Number(e.target.value)))}
-                className="w-24 h-11 px-3 text-center font-bold text-base rounded-xl bg-white dark:bg-surface-dark border border-gray-300 dark:border-white/10 text-gray-900 dark:text-white outline-none focus:ring-2 focus:ring-primary"
-              />
-              <span className="text-xs text-gray-600 dark:text-gray-400 font-medium">
-                cuba(s) de aproximadamente <strong>{weightPerTub} kg</strong> cada
-              </span>
+              <div className="flex items-center gap-3">
+                <input
+                  type="number"
+                  min="0"
+                  max="20"
+                  value={safeTubs}
+                  onChange={(e) => {
+                    const v = parseInt(e.target.value, 10);
+                    setTubsCount(Number.isFinite(v) ? Math.min(20, Math.max(0, v)) : 0);
+                  }}
+                  className="w-24 h-11 px-3 text-center font-bold text-base rounded-xl bg-white dark:bg-surface-dark border border-gray-300 dark:border-white/10 text-gray-900 dark:text-white outline-none focus:ring-2 focus:ring-primary"
+                />
+                <span className="text-xs text-gray-600 dark:text-gray-400 font-medium">
+                  {safeTubs > 0
+                    ? `cuba(s) de aproximadamente ${weightPerTub} kg cada`
+                    : 'Nenhuma cuba será gerada automaticamente'}
+                </span>
+              </div>
             </div>
-          </div>
+          ) : (
+            <div className="p-4 rounded-2xl bg-gray-50 dark:bg-black/20 border border-gray-200 dark:border-white/10 text-xs text-gray-600 dark:text-gray-400">
+              <strong className="text-gray-900 dark:text-white block mb-0.5">
+                Fórmula base sem produto de venda vinculado
+              </strong>
+              A baixa de ingredientes será executada normalmente no estoque, porém cubas de balcão só
+              são geradas automaticamente quando a fórmula estiver vinculada a um produto/sabor.
+            </div>
+          )}
 
           {/* Observações */}
           <div>
@@ -222,7 +264,8 @@ const CompleteBatchModal: React.FC<CompleteBatchModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="px-4 py-2.5 rounded-xl border border-gray-200 dark:border-white/10 text-xs font-bold text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-white/5 transition-colors"
+              disabled={loading}
+              className="px-4 py-2.5 rounded-xl border border-gray-200 dark:border-white/10 text-xs font-bold text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-white/5 transition-colors disabled:opacity-40"
             >
               Cancelar
             </button>

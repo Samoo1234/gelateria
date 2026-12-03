@@ -4,6 +4,7 @@ import { Database } from '../lib/database.types';
 export type ProductRow = Database['public']['Tables']['products']['Row'];
 export type CategoryRow = Database['public']['Tables']['categories']['Row'];
 export type ContainerRow = Database['public']['Tables']['containers']['Row'];
+export type TerminalRow = Database['public']['Tables']['terminals']['Row'];
 
 export interface SaleItemPayload {
   product_id: string;
@@ -21,8 +22,22 @@ export interface SaleItemPayload {
   notes?: string | null;
 }
 
+export type AcceptedPaymentMethod =
+  | 'money'
+  | 'credit_card'
+  | 'debit_card'
+  | 'pix'
+  | 'meal_voucher'
+  | 'other'
+  | 'DINHEIRO'
+  | 'PIX'
+  | 'CARTAO_DEBITO'
+  | 'CARTAO_CREDITO'
+  | 'VALE_REFEICAO'
+  | 'OUTRO';
+
 export interface PaymentPayload {
-  payment_method: 'money' | 'credit_card' | 'debit_card' | 'pix';
+  payment_method: AcceptedPaymentMethod;
   amount: number;
   change_amount?: number;
 }
@@ -33,6 +48,7 @@ export interface FinalizeSalePayload {
   employee_id?: string | null;
   customer_id?: string | null;
   discount?: number;
+  notes?: string | null;
   idempotency_key?: string | null;
   items: SaleItemPayload[];
   payments: PaymentPayload[];
@@ -61,34 +77,48 @@ export interface PricingRuleRow {
   is_active: boolean;
 }
 
+const PAYMENT_METHOD_MAP: Record<string, string> = {
+  money: 'DINHEIRO',
+  pix: 'PIX',
+  debit_card: 'CARTAO_DEBITO',
+  credit_card: 'CARTAO_CREDITO',
+  meal_voucher: 'VALE_REFEICAO',
+  other: 'OUTRO',
+  DINHEIRO: 'DINHEIRO',
+  PIX: 'PIX',
+  CARTAO_DEBITO: 'CARTAO_DEBITO',
+  CARTAO_CREDITO: 'CARTAO_CREDITO',
+  VALE_REFEICAO: 'VALE_REFEICAO',
+  OUTRO: 'OUTRO',
+};
+
 export const orderService = {
   /**
    * Finaliza a venda chamando a RPC atômica finalize_sale no PostgreSQL.
-   * O cálculo e a validação de preços são 100% seguros e processados no servidor.
-   * Suporta idempotência contra duplo clique / refresh acidental.
    */
   async finalizeSale(payload: FinalizeSalePayload): Promise<FinalizeSaleResult> {
-    // Normaliza os métodos de pagamento para o formato do CHECK constraint do banco
-    const methodMap: Record<string, string> = {
-      'money': 'DINHEIRO',
-      'pix': 'PIX',
-      'debit_card': 'CARTAO_DEBITO',
-      'credit_card': 'CARTAO_CREDITO',
-      'DINHEIRO': 'DINHEIRO',
-      'PIX': 'PIX',
-      'CARTAO_DEBITO': 'CARTAO_DEBITO',
-      'CARTAO_CREDITO': 'CARTAO_CREDITO'
-    };
+    const fallbackKey =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? `pos-${crypto.randomUUID()}`
+        : `pos-${Date.now()}-${Math.random().toString(36).substring(2, 11)}`;
 
-    const idempotencyKey = payload.idempotency_key || `pos-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
+    const idempotencyKey = payload.idempotency_key?.trim() || fallbackKey;
+
+    const normalizedPayments = payload.payments.map((p) => {
+      const mapped = PAYMENT_METHOD_MAP[p.payment_method];
+      if (!mapped) {
+        throw new Error(`Forma de pagamento inválida: ${p.payment_method}`);
+      }
+      return {
+        ...p,
+        payment_method: mapped,
+      };
+    });
 
     const normalizedPayload = {
       ...payload,
       idempotency_key: idempotencyKey,
-      payments: payload.payments.map(p => ({
-        ...p,
-        payment_method: methodMap[p.payment_method] || 'DINHEIRO'
-      }))
+      payments: normalizedPayments,
     };
 
     const { data, error } = await supabase.rpc('finalize_sale', {
@@ -100,18 +130,17 @@ export const orderService = {
       throw new Error(error.message || 'Falha ao processar venda no servidor.');
     }
 
-    return data as FinalizeSaleResult;
+    return data as unknown as FinalizeSaleResult;
   },
 
   /**
    * Cancela uma venda de forma atômica e auditável.
-   * Estorna pontos de fidelidade se houver cliente vinculado e registra log de auditoria.
    */
   async cancelSale(orderId: string, employeeId: string, reason: string) {
     const { data, error } = await supabase.rpc('cancel_sale', {
       p_order_id: orderId,
       p_cancelled_by: employeeId,
-      p_reason: reason
+      p_reason: reason,
     });
 
     if (error) {
@@ -134,11 +163,13 @@ export const orderService = {
 
     if (error) {
       console.error('Erro ao buscar regras de precificação:', error);
-      return [];
+      throw error;
     }
+
     return (data || []).map((r: any) => ({
       ...r,
-      base_price: Number(r.base_price)
+      base_price: Number(r.base_price),
+      priority: Number(r.priority ?? 0),
     }));
   },
 
@@ -185,7 +216,7 @@ export const orderService = {
   },
 
   /**
-   * Busca todos os produtos ativos com informações da categoria.
+   * Busca todos os produtos ativos.
    */
   async getProducts(): Promise<ProductRow[]> {
     const { data, error } = await supabase
@@ -209,7 +240,8 @@ export const orderService = {
       .from('containers')
       .select('*')
       .eq('is_active', true)
-      .order('sale_type', { ascending: false });
+      .order('sale_type', { ascending: false })
+      .order('name', { ascending: true });
 
     if (error) {
       console.error('Erro ao buscar recipientes:', error);
@@ -221,7 +253,7 @@ export const orderService = {
   /**
    * Busca terminais ativos para vínculo do PDV.
    */
-  async getTerminals() {
+  async getTerminals(): Promise<TerminalRow[]> {
     const { data, error } = await supabase
       .from('terminals')
       .select('*')
@@ -250,5 +282,5 @@ export const orderService = {
       throw error;
     }
     return data || [];
-  }
+  },
 };

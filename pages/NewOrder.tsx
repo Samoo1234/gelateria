@@ -1,30 +1,31 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { POSLayout } from '../components/POSLayout';
-import { usePOS, CartItemUI } from '../hooks/usePOS';
-import { ProductRow } from '../services/orderService';
+import { usePOS } from '../hooks/usePOS';
+import { ProductRow, PaymentPayload } from '../services/orderService';
 import { ScoopSelectionModal } from '../components/ScoopSelectionModal';
 import { WeightSelectionModal } from '../components/WeightSelectionModal';
 import { CheckoutModal } from '../components/CheckoutModal';
 import { CashRegisterModal } from '../components/CashRegisterModal';
-import { 
-  Search, 
-  Trash2, 
-  Plus, 
-  Minus, 
-  ShoppingBag, 
-  Sparkles, 
-  IceCream, 
-  CheckCircle2, 
+import { formatBRL } from '../lib/posPricing';
+import {
+  Search,
+  Trash2,
+  Plus,
+  Minus,
+  ShoppingBag,
+  Sparkles,
+  IceCream,
+  CheckCircle2,
   RefreshCw,
   AlertTriangle,
   Scale,
-  Printer
+  Lock,
 } from 'lucide-react';
-import { defaultReceiptPrinter } from '../services/printer/ReceiptPrinterAdapter';
 
 const NewOrder: React.FC = () => {
   const {
     categories,
+    pricingRules,
     scoopContainers,
     weightContainers,
     availableFlavors,
@@ -48,32 +49,84 @@ const NewOrder: React.FC = () => {
     isProcessingSale,
     catalogError,
     activeTerminalId,
+    activeTerminalCode,
     activeCashierId,
+    operatorName,
     activeSession,
     refreshSession,
-    lastSaleResult,
     refreshCatalog,
   } = usePOS();
 
-  // Estados de modais
   const [scoopModalProduct, setScoopModalProduct] = useState<ProductRow | null>(null);
   const [weightModalProduct, setWeightModalProduct] = useState<ProductRow | null>(null);
   const [isCheckoutOpen, setIsCheckoutOpen] = useState(false);
   const [isCashRegisterOpen, setIsCashRegisterOpen] = useState(false);
   const [saleSuccessMessage, setSaleSuccessMessage] = useState<string | null>(null);
+  const [confirmClearCart, setConfirmClearCart] = useState(false);
 
-  // Atalhos de teclado operacionais para touchscreen e operador (Etapa 31)
-  React.useEffect(() => {
+  const successTimeoutRef = useRef<number | null>(null);
+  const clearConfirmTimeoutRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (successTimeoutRef.current !== null) {
+        window.clearTimeout(successTimeoutRef.current);
+      }
+      if (clearConfirmTimeoutRef.current !== null) {
+        window.clearTimeout(clearConfirmTimeoutRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (cart.length === 0) {
+      setConfirmClearCart(false);
+    }
+  }, [cart.length]);
+
+  const requestClearCart = React.useCallback(() => {
+    if (cart.length === 0 || isProcessingSale) return;
+
+    if (!confirmClearCart) {
+      setConfirmClearCart(true);
+      if (clearConfirmTimeoutRef.current !== null) {
+        window.clearTimeout(clearConfirmTimeoutRef.current);
+      }
+      clearConfirmTimeoutRef.current = window.setTimeout(() => {
+        setConfirmClearCart(false);
+      }, 3000);
+      return;
+    }
+
+    if (clearConfirmTimeoutRef.current !== null) {
+      window.clearTimeout(clearConfirmTimeoutRef.current);
+      clearConfirmTimeoutRef.current = null;
+    }
+    setConfirmClearCart(false);
+    clearCart();
+  }, [cart.length, isProcessingSale, confirmClearCart, clearCart]);
+
+  const anyModalOpen = Boolean(
+    scoopModalProduct || weightModalProduct || isCheckoutOpen || isCashRegisterOpen
+  );
+
+  // Atalhos de teclado operacionais para touchscreen e operador
+  useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      const targetTag = (e.target as HTMLElement | null)?.tagName;
+      const isTextInputFocused =
+        targetTag === 'INPUT' || targetTag === 'TEXTAREA' || targetTag === 'SELECT';
+
       if (e.key === 'F2') {
+        if (anyModalOpen || isProcessingSale || cart.length === 0 || isTextInputFocused) return;
         e.preventDefault();
-        clearCart();
+        requestClearCart();
       } else if (e.key === 'F4') {
+        if (anyModalOpen || isProcessingSale || cart.length === 0 || !activeSession) return;
         e.preventDefault();
-        if (cart.length > 0 && !isCheckoutOpen) {
-          setIsCheckoutOpen(true);
-        }
+        setIsCheckoutOpen(true);
       } else if (e.key === 'Escape') {
+        if (isProcessingSale) return;
         setScoopModalProduct(null);
         setWeightModalProduct(null);
         setIsCheckoutOpen(false);
@@ -83,11 +136,9 @@ const NewOrder: React.FC = () => {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [cart.length, isCheckoutOpen, clearCart]);
+  }, [anyModalOpen, isProcessingSale, cart.length, activeSession, requestClearCart]);
 
-  // Manipular clique no produto
   const handleProductClick = (product: ProductRow) => {
-    // Se for sorvete por bola ou tiver recipientes associados
     if (product.sale_type === 'SCOOP' || product.is_flavor) {
       setScoopModalProduct(product);
       return;
@@ -98,14 +149,19 @@ const NewOrder: React.FC = () => {
       return;
     }
 
-    // Caso padrão: produto unitário
     addUnitProduct(product);
   };
 
-  const handleCheckoutSuccess = async (payments: any) => {
+  const handleCheckoutSuccess = async (payments: PaymentPayload[]) => {
     const result = await finalizeSale(payments);
-    setSaleSuccessMessage(`Pedido ${result.order_number} finalizado com sucesso! Total: R$ ${result.total.toFixed(2).replace('.', ',')}`);
-    setTimeout(() => {
+    const authoritativeTotal = Number(result.total ?? total);
+    setSaleSuccessMessage(
+      `Pedido ${result.order_number} finalizado com sucesso! Total: R$ ${formatBRL(authoritativeTotal)}`
+    );
+    if (successTimeoutRef.current !== null) {
+      window.clearTimeout(successTimeoutRef.current);
+    }
+    successTimeoutRef.current = window.setTimeout(() => {
       setSaleSuccessMessage(null);
     }, 4000);
     return result;
@@ -113,14 +169,14 @@ const NewOrder: React.FC = () => {
 
   return (
     <POSLayout
+      operatorName={operatorName}
+      terminalCode={activeTerminalCode}
       sessionStatus={activeSession ? 'OPEN' : 'CLOSED'}
       onOpenCashRegister={() => setIsCashRegisterOpen(true)}
     >
       <div className="flex h-full w-full overflow-hidden">
-        
         {/* Painel Esquerdo: Catálogo & Seleção Touch */}
         <div className="flex flex-col w-3/5 border-r border-primary/20 bg-background-light dark:bg-background-dark">
-          
           {/* Barra de Busca & Ações Rápidas */}
           <div className="p-4 border-b border-primary/20 bg-surface-light dark:bg-surface-dark/50">
             <div className="flex items-center gap-3">
@@ -135,6 +191,7 @@ const NewOrder: React.FC = () => {
                 />
                 {searchQuery && (
                   <button
+                    type="button"
                     onClick={() => setSearchQuery('')}
                     className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-bold text-text-muted hover:text-primary px-2 py-1"
                   >
@@ -144,6 +201,7 @@ const NewOrder: React.FC = () => {
               </div>
 
               <button
+                type="button"
                 onClick={refreshCatalog}
                 title="Recarregar catálogo do servidor"
                 className="p-3 rounded-xl border border-primary/20 bg-primary/5 hover:bg-primary/15 text-primary transition-colors active:scale-95"
@@ -155,6 +213,7 @@ const NewOrder: React.FC = () => {
             {/* Categorias Touch Bar */}
             <div className="flex items-center gap-2 overflow-x-auto pt-3 pb-1 scrollbar-none">
               <button
+                type="button"
                 onClick={() => setActiveCategoryId(null)}
                 className={`px-4 py-2.5 rounded-xl font-bold text-xs shrink-0 transition-all cursor-pointer min-h-[42px] ${
                   activeCategoryId === null
@@ -167,6 +226,7 @@ const NewOrder: React.FC = () => {
               {categories.map((cat) => (
                 <button
                   key={cat.id}
+                  type="button"
                   onClick={() => setActiveCategoryId(cat.id)}
                   className={`px-4 py-2.5 rounded-xl font-bold text-xs shrink-0 transition-all cursor-pointer min-h-[42px] ${
                     activeCategoryId === cat.id
@@ -208,6 +268,7 @@ const NewOrder: React.FC = () => {
                   return (
                     <button
                       key={product.id}
+                      type="button"
                       onClick={() => handleProductClick(product)}
                       className="group flex flex-col justify-between p-3.5 rounded-2xl border border-primary/20 bg-surface-light dark:bg-surface-dark hover:border-primary hover:shadow-lg transition-all text-left cursor-pointer active:scale-95 min-h-[130px]"
                     >
@@ -217,12 +278,18 @@ const NewOrder: React.FC = () => {
                             {product.name}
                           </span>
                           {isScoop && (
-                            <span className="shrink-0 p-1 rounded-md bg-primary/20 text-primary" title="Sorvete por Bola">
+                            <span
+                              className="shrink-0 p-1 rounded-md bg-primary/20 text-primary"
+                              title="Sorvete por Bola"
+                            >
                               <IceCream className="size-3.5" />
                             </span>
                           )}
                           {isWeight && (
-                            <span className="shrink-0 p-1 rounded-md bg-caramel/20 text-caramel" title="Por Quilo">
+                            <span
+                              className="shrink-0 p-1 rounded-md bg-caramel/20 text-caramel"
+                              title="Por Quilo"
+                            >
                               <Scale className="size-3.5" />
                             </span>
                           )}
@@ -240,7 +307,7 @@ const NewOrder: React.FC = () => {
                           {isWeight ? 'Por kg' : isScoop ? 'Por bola' : 'Unidade'}
                         </span>
                         <span className="text-sm font-extrabold text-primary">
-                          R$ {Number(product.price).toFixed(2).replace('.', ',')}
+                          R$ {formatBRL(Number(product.price))}
                         </span>
                       </div>
                     </button>
@@ -253,7 +320,6 @@ const NewOrder: React.FC = () => {
 
         {/* Painel Direito: Carrinho Touchscreen & Checkout */}
         <div className="flex flex-col w-2/5 bg-primary/5 dark:bg-primary/5 border-l border-primary/10">
-          
           {/* Header do Carrinho */}
           <div className="flex items-center justify-between p-4 border-b border-primary/20 bg-surface-light dark:bg-surface-dark/50">
             <div className="flex items-center gap-2">
@@ -264,14 +330,37 @@ const NewOrder: React.FC = () => {
             </div>
             {cart.length > 0 && (
               <button
-                onClick={clearCart}
-                className="flex items-center gap-1 text-xs font-bold text-red-500 hover:text-red-700 px-2 py-1 rounded-lg hover:bg-red-50 dark:hover:bg-red-900/20 transition-colors"
+                type="button"
+                onClick={requestClearCart}
+                disabled={isProcessingSale}
+                className={`flex items-center gap-1 text-xs font-bold px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
+                  confirmClearCart
+                    ? 'bg-red-600 text-white hover:bg-red-700'
+                    : 'text-red-500 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-900/20'
+                }`}
               >
                 <Trash2 className="size-3.5" />
-                Limpar
+                {confirmClearCart ? 'Confirmar Limpar (F2)' : 'Limpar'}
               </button>
             )}
           </div>
+
+          {/* Aviso de Caixa Fechado */}
+          {!activeSession && (
+            <div className="mx-4 mt-3 flex items-center justify-between gap-2 p-3 rounded-xl bg-amber-100 dark:bg-amber-900/40 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-xs font-bold">
+              <div className="flex items-center gap-2">
+                <Lock className="size-4 shrink-0 text-amber-700 dark:text-amber-300" />
+                <span>Caixa fechado. Abra o caixa para finalizar vendas.</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsCashRegisterOpen(true)}
+                className="shrink-0 px-3 py-1.5 rounded-lg bg-amber-600 text-white hover:bg-amber-700 transition-colors cursor-pointer"
+              >
+                Abrir Caixa
+              </button>
+            </div>
+          )}
 
           {/* Banner de Sucesso de Venda */}
           {saleSuccessMessage && (
@@ -316,6 +405,7 @@ const NewOrder: React.FC = () => {
                       )}
                     </div>
                     <button
+                      type="button"
                       onClick={() => removeCartItem(item.id)}
                       className="text-text-muted hover:text-red-500 p-1 rounded-md transition-colors"
                     >
@@ -329,6 +419,7 @@ const NewOrder: React.FC = () => {
                       {item.saleType !== 'WEIGHT' ? (
                         <>
                           <button
+                            type="button"
                             onClick={() => updateItemQuantity(item.id, -1)}
                             className="size-7 rounded-lg bg-primary/20 text-[#0d1b14] dark:text-surface-light hover:bg-primary/30 flex items-center justify-center transition-colors active:scale-95"
                           >
@@ -338,6 +429,7 @@ const NewOrder: React.FC = () => {
                             {item.quantity}
                           </span>
                           <button
+                            type="button"
                             onClick={() => updateItemQuantity(item.id, 1)}
                             className="size-7 rounded-lg bg-primary/20 text-[#0d1b14] dark:text-surface-light hover:bg-primary/30 flex items-center justify-center transition-colors active:scale-95"
                           >
@@ -352,7 +444,7 @@ const NewOrder: React.FC = () => {
                     </div>
 
                     <span className="font-black text-sm text-primary">
-                      R$ {item.subtotal.toFixed(2).replace('.', ',')}
+                      R$ {formatBRL(item.subtotal)}
                     </span>
                   </div>
                 </div>
@@ -364,13 +456,13 @@ const NewOrder: React.FC = () => {
           <div className="p-4 border-t-2 border-dashed border-primary/30 bg-surface-light dark:bg-surface-dark space-y-3">
             <div className="flex justify-between text-xs text-text-muted font-semibold">
               <span>Subtotal</span>
-              <span>R$ {subtotal.toFixed(2).replace('.', ',')}</span>
+              <span>R$ {formatBRL(subtotal)}</span>
             </div>
-            
+
             {discount > 0 && (
               <div className="flex justify-between text-xs text-red-500 font-semibold">
                 <span>Desconto</span>
-                <span>- R$ {discount.toFixed(2).replace('.', ',')}</span>
+                <span>- R$ {formatBRL(discount)}</span>
               </div>
             )}
 
@@ -379,22 +471,23 @@ const NewOrder: React.FC = () => {
                 Total a Pagar
               </span>
               <span className="text-2xl font-black text-primary">
-                R$ {total.toFixed(2).replace('.', ',')}
+                R$ {formatBRL(total)}
               </span>
             </div>
 
             <button
+              type="button"
               onClick={() => setIsCheckoutOpen(true)}
-              disabled={cart.length === 0 || isProcessingSale}
+              disabled={!activeSession || cart.length === 0 || isProcessingSale}
               className="w-full py-4 rounded-xl font-black text-base bg-primary text-[#0d1b14] hover:bg-opacity-90 disabled:opacity-40 disabled:cursor-not-allowed shadow-lg transition-transform active:scale-95 flex items-center justify-center gap-2 cursor-pointer"
             >
               <Sparkles className="size-5" />
-              Cobrar / Finalizar (R$ {total.toFixed(2).replace('.', ',')})
+              {!activeSession
+                ? 'Abra o Caixa para Finalizar'
+                : `Cobrar / Finalizar (R$ ${formatBRL(total)})`}
             </button>
           </div>
-
         </div>
-
       </div>
 
       {/* Modal de Escolha de Bolas / Sabores */}
@@ -405,6 +498,7 @@ const NewOrder: React.FC = () => {
           baseProduct={scoopModalProduct}
           availableContainers={scoopContainers}
           availableFlavors={availableFlavors}
+          pricingRules={pricingRules}
           onConfirm={(container, flavors, notes) => {
             addScoopItem(scoopModalProduct, container, flavors, notes);
           }}
@@ -434,8 +528,8 @@ const NewOrder: React.FC = () => {
           isProcessing={isProcessingSale}
           cartItems={cart}
           discount={discount}
-          terminalCode="CAIXA-01"
-          operatorName="Operador PDV"
+          terminalCode={activeTerminalCode}
+          operatorName={operatorName}
         />
       )}
 

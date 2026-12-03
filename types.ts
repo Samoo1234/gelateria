@@ -101,7 +101,7 @@ export interface IngredientTechnicalProfile {
   other_sugars_pct: number;
   pod_factor: number; // sacarose = 1.0
   pac_factor: number; // sacarose = 1.0
-  density_g_ml: number;
+  density_g_ml: number | null;
   is_mix_ingredient: boolean;
   data_status: DataStatus;
   validated_by?: string | null;
@@ -120,6 +120,7 @@ export interface FormulationIngredientItem {
   ingredientName: string;
   quantity: number; // na unidade escolhida
   unit: UnitType;
+  baseUnit?: UnitType;
   costPerUnit: number;
   isClosingIngredient?: boolean;
   profile?: IngredientTechnicalProfile | null;

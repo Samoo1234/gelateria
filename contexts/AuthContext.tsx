@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import { supabase } from '../lib/supabase';
 import { auditService } from '../services/auditService';
 
@@ -7,7 +7,6 @@ export interface EmployeeUser {
   name: string;
   role: 'Administrador' | 'Gerente' | 'Produção' | 'Caixa' | string;
   email?: string | null;
-  pin_code?: string | null;
   status: 'Active' | 'Inactive' | string;
 }
 
@@ -17,144 +16,184 @@ interface AuthContextType {
   loginWithPin: (pin: string) => Promise<{ success: boolean; message?: string }>;
   loginWithEmail: (email: string, password: string) => Promise<{ success: boolean; message?: string }>;
   switchUser: (pin: string) => Promise<{ success: boolean; message?: string }>;
-  logout: () => void;
+  logout: () => Promise<void>;
   hasRole: (allowedRoles: string[]) => boolean;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
-const STORAGE_KEY = 'gelato_manager_auth_user';
+const LEGACY_STORAGE_KEY = 'gelato_manager_auth_user';
+
+async function extractFunctionErrorMessage(error: unknown, fallback: string): Promise<string> {
+  if (!error || typeof error !== 'object') return fallback;
+  const errObj = error as { message?: string; context?: Response };
+  if (errObj.context && typeof errObj.context.json === 'function') {
+    try {
+      const body = await errObj.context.clone().json();
+      if (body && typeof body.error === 'string' && body.error.trim()) {
+        return body.error;
+      }
+    } catch {
+      // ignora erro ao ler JSON de resposta
+    }
+  }
+  return errObj.message || fallback;
+}
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<EmployeeUser | null>(null);
   const [loading, setLoading] = useState(true);
 
-  // Carrega sessão salva no localStorage ao iniciar
-  useEffect(() => {
-    try {
-      const savedUser = localStorage.getItem(STORAGE_KEY);
-      if (savedUser) {
-        setUser(JSON.parse(savedUser));
-      }
-    } catch (e) {
-      console.error('Falha ao recuperar sessão local:', e);
-      localStorage.removeItem(STORAGE_KEY);
-    } finally {
-      setLoading(false);
+  const fetchMyProfile = useCallback(async (): Promise<EmployeeUser | null> => {
+    const { data, error } = await supabase.rpc('get_my_employee_profile');
+    if (error || !data || data.length === 0) {
+      return null;
     }
+    const row = data[0];
+    return {
+      id: row.id,
+      name: row.name,
+      role: row.role,
+      email: row.email,
+      status: row.status,
+    };
   }, []);
 
+  useEffect(() => {
+    let active = true;
+    // Remove qualquer sessão legada insegura salva em localStorage
+    try {
+      localStorage.removeItem(LEGACY_STORAGE_KEY);
+    } catch {
+      // ignore storage errors
+    }
+
+    const hydrate = async () => {
+      try {
+        const { data: { session } } = await supabase.auth.getSession();
+        if (!session) {
+          if (active) setUser(null);
+          return;
+        }
+        const profile = await fetchMyProfile();
+        if (!profile) {
+          await supabase.auth.signOut().catch(() => {});
+          if (active) setUser(null);
+          return;
+        }
+        if (active) setUser(profile);
+      } catch (err) {
+        console.error('Falha ao validar sessão autenticada:', err);
+        if (active) setUser(null);
+      } finally {
+        if (active) setLoading(false);
+      }
+    };
+
+    hydrate();
+
+    const { data: authListener } = supabase.auth.onAuthStateChange(async (event, session) => {
+      if (!active) return;
+      if (event === 'SIGNED_OUT' || !session) {
+        setUser(null);
+        return;
+      }
+      if (event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') {
+        const profile = await fetchMyProfile();
+        if (!profile) {
+          await supabase.auth.signOut().catch(() => {});
+          if (active) setUser(null);
+        } else if (active) {
+          setUser(profile);
+        }
+      }
+    });
+
+    return () => {
+      active = false;
+      authListener.subscription.unsubscribe();
+    };
+  }, [fetchMyProfile]);
+
   const loginWithPin = async (pin: string): Promise<{ success: boolean; message?: string }> => {
-    if (!pin || pin.trim().length < 4) {
-      return { success: false, message: 'Digite o PIN de 4 dígitos.' };
+    const cleanPin = pin.trim();
+    if (!/^\d{4,6}$/.test(cleanPin)) {
+      return { success: false, message: 'Digite um PIN numérico de 4 a 6 dígitos.' };
     }
 
     try {
-      const { data, error } = await supabase
-        .from('employees')
-        .select('id, name, role, email, pin_code, status')
-        .eq('pin_code', pin.trim())
-        .eq('status', 'Active')
-        .single();
+      const { data, error } = await supabase.functions.invoke<{
+        session?: { access_token: string; refresh_token: string };
+        user?: EmployeeUser;
+        error?: string;
+      }>('pin-login', {
+        body: { pin: cleanPin },
+      });
 
-      if (error || !data) {
-        return { success: false, message: 'PIN incorreto ou operador inativo.' };
+      if (error || !data?.session || !data?.user) {
+        const msg = await extractFunctionErrorMessage(
+          error,
+          data?.error || 'PIN incorreto ou operador inativo.'
+        );
+        return { success: false, message: msg };
       }
 
-      const employee: EmployeeUser = {
-        id: data.id,
-        name: data.name,
-        role: data.role,
-        email: data.email,
-        pin_code: data.pin_code,
-        status: data.status,
-      };
+      const { error: sessionErr } = await supabase.auth.setSession({
+        access_token: data.session.access_token,
+        refresh_token: data.session.refresh_token,
+      });
 
-      setUser(employee);
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(employee));
+      if (sessionErr) {
+        return { success: false, message: 'Não foi possível estabelecer a sessão autenticada.' };
+      }
 
-      // Auditoria
-      auditService.logSecurityEvent(
-        'LOGIN_PIN_SUCCESS',
-        'employees',
-        employee.id,
-        { operator: employee.name, role: employee.role },
-        employee.id
-      ).catch(() => {});
-
+      setUser(data.user);
       return { success: true };
-    } catch (err: any) {
-      return { success: false, message: err.message || 'Erro ao validar PIN.' };
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Erro ao validar PIN.';
+      return { success: false, message };
     }
   };
 
   const loginWithEmail = async (email: string, password: string): Promise<{ success: boolean; message?: string }> => {
-    if (!email || !password) {
+    const cleanEmail = email.trim();
+    if (!cleanEmail || !password) {
       return { success: false, message: 'Preencha email e senha.' };
     }
 
     try {
-      // 1. Tenta autenticação via Supabase Auth
-      const { data: authData, error: authError } = await supabase.auth.signInWithPassword({
-        email: email.trim(),
+      const { error: authError } = await supabase.auth.signInWithPassword({
+        email: cleanEmail,
         password,
       });
 
       if (authError) {
-        // Fallback: busca pelo email na tabela employees se for admin de demonstração
-        const { data: empData, error: empError } = await supabase
-          .from('employees')
-          .select('id, name, role, email, pin_code, status')
-          .eq('email', email.trim())
-          .eq('status', 'Active')
-          .single();
-
-        if (!empError && empData && (password === 'admin123' || password === empData.pin_code)) {
-          const employee: EmployeeUser = {
-            id: empData.id,
-            name: empData.name,
-            role: empData.role,
-            email: empData.email,
-            pin_code: empData.pin_code,
-            status: empData.status,
-          };
-          setUser(employee);
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(employee));
-          return { success: true };
-        }
-
-        return { success: false, message: authError.message || 'Credenciais inválidas.' };
+        return { success: false, message: 'E-mail ou senha inválidos.' };
       }
 
-      // 2. Se autenticado no Supabase Auth, busca registro de funcionário correspondente
-      const { data: empData } = await supabase
-        .from('employees')
-        .select('id, name, role, email, pin_code, status')
-        .eq('email', email.trim())
-        .single();
+      const profile = await fetchMyProfile();
+      if (!profile) {
+        await supabase.auth.signOut().catch(() => {});
+        return {
+          success: false,
+          message: 'Usuário autenticado não possui colaborador ativo vinculado.',
+        };
+      }
 
-      const employee: EmployeeUser = empData || {
-        id: authData.user?.id || 'admin-user',
-        name: authData.user?.user_metadata?.name || email.split('@')[0],
-        role: 'Administrador',
-        email: email.trim(),
-        status: 'Active',
-      };
-
-      setUser(employee);
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(employee));
+      setUser(profile);
 
       auditService.logSecurityEvent(
         'LOGIN_EMAIL_SUCCESS',
         'employees',
-        employee.id,
-        { email: employee.email, role: employee.role },
-        employee.id
+        profile.id,
+        { email: profile.email, role: profile.role },
+        profile.id
       ).catch(() => {});
 
       return { success: true };
-    } catch (err: any) {
-      return { success: false, message: err.message || 'Erro no login com e-mail.' };
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Erro no login com e-mail.';
+      return { success: false, message };
     }
   };
 
@@ -162,27 +201,37 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return loginWithPin(pin);
   };
 
-  const logout = () => {
-    if (user) {
-      auditService.logSecurityEvent(
-        'LOGOUT',
-        'employees',
-        user.id,
-        { operator: user.name },
-        user.id
-      ).catch(() => {});
-    }
+  const logout = async () => {
+    const currentUser = user;
     setUser(null);
-    localStorage.removeItem(STORAGE_KEY);
-    supabase.auth.signOut().catch(() => {});
+    try {
+      localStorage.removeItem(LEGACY_STORAGE_KEY);
+    } catch {
+      // ignore storage errors
+    }
+
+    if (currentUser) {
+      await auditService
+        .logSecurityEvent(
+          'LOGOUT',
+          'employees',
+          currentUser.id,
+          { operator: currentUser.name },
+          currentUser.id
+        )
+        .catch(() => {});
+    }
+
+    await supabase.auth.signOut().catch(() => {});
   };
 
   const hasRole = (allowedRoles: string[]): boolean => {
     if (!user) return false;
-    if (user.role === 'Administrador' || user.role === 'Admin' || user.role === 'Gerente') {
-      return true; // Administradores têm acesso total
+    const roleLower = (user.role || '').toLowerCase();
+    if (roleLower === 'administrador' || roleLower === 'admin') {
+      return true;
     }
-    return allowedRoles.map(r => r.toLowerCase()).includes(user.role.toLowerCase());
+    return allowedRoles.map((r) => r.toLowerCase()).includes(roleLower);
   };
 
   return (

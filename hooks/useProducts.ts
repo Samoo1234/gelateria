@@ -1,72 +1,105 @@
-import { useState, useEffect } from 'react';
-import { getProductsWithCost, createProduct, updateProduct, deleteProduct } from '../services/productService';
+import { useState, useEffect, useCallback, useRef } from 'react';
+import {
+  getProductsWithCost,
+  createProduct,
+  updateProduct,
+  deleteProduct,
+} from '../services/productService';
 
 export const useProducts = () => {
-    const [products, setProducts] = useState<any[]>([]);
-    const [loading, setLoading] = useState(true);
-    const [error, setError] = useState<Error | null>(null);
+  const [products, setProducts] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<Error | null>(null);
+  const [mutationError, setMutationError] = useState<Error | null>(null);
 
-    const fetchProducts = async () => {
-        try {
-            setLoading(true);
-            setError(null);
-            const data = await getProductsWithCost();
-            setProducts(data || []);
-        } catch (err) {
-            setError(err as Error);
-            console.error('Error fetching products:', err);
-        } finally {
-            setLoading(false);
-        }
-    };
+  const requestIdRef = useRef(0);
 
-    useEffect(() => {
-        fetchProducts();
-    }, []);
+  const fetchProducts = useCallback(async () => {
+    const requestId = ++requestIdRef.current;
+    try {
+      setLoading(true);
+      setError(null);
+      const data = await getProductsWithCost();
+      if (requestId === requestIdRef.current) {
+        setProducts(data || []);
+      }
+    } catch (err) {
+      if (requestId === requestIdRef.current) {
+        setError(err as Error);
+      }
+      console.error('Error fetching products:', err);
+    } finally {
+      if (requestId === requestIdRef.current) {
+        setLoading(false);
+      }
+    }
+  }, []);
 
-    const addProduct = async (productData: any) => {
-        try {
-            await createProduct(productData);
-            await fetchProducts();
-            return true;
-        } catch (err) {
-            setError(err as Error);
-            console.error('Error creating product:', err);
-            return false;
-        }
-    };
+  useEffect(() => {
+    void fetchProducts();
+  }, [fetchProducts]);
 
-    const editProduct = async (id: string, updates: any) => {
-        try {
-            await updateProduct(id, updates);
-            await fetchProducts();
-            return true;
-        } catch (err) {
-            setError(err as Error);
-            console.error('Error updating product:', err);
-            return false;
-        }
-    };
+  const clearMutationError = useCallback(() => {
+    setMutationError(null);
+  }, []);
 
-    const removeProduct = async (id: string) => {
-        try {
-            await deleteProduct(id);
-            await fetchProducts();
-            return true;
-        } catch (err) {
-            setError(err as Error);
-            console.error('Error deleting product:', err);
-            return false;
-        }
-    };
+  const addProduct = useCallback(
+    async (productData: any) => {
+      try {
+        setMutationError(null);
+        await createProduct(productData);
+        await fetchProducts();
+        return true;
+      } catch (err) {
+        setMutationError(err as Error);
+        console.error('Error creating product:', err);
+        return false;
+      }
+    },
+    [fetchProducts]
+  );
 
-    return {
-        products,
-        loading,
-        error,
-        refetch: fetchProducts,
-        addProduct,
-        editProduct,
-        removeProduct
-    };
+  const editProduct = useCallback(
+    async (id: string, updates: any) => {
+      try {
+        setMutationError(null);
+        await updateProduct(id, updates);
+        await fetchProducts();
+        return true;
+      } catch (err) {
+        setMutationError(err as Error);
+        console.error('Error updating product:', err);
+        return false;
+      }
+    },
+    [fetchProducts]
+  );
+
+  const removeProduct = useCallback(
+    async (id: string) => {
+      try {
+        setMutationError(null);
+        await deleteProduct(id);
+        await fetchProducts();
+        return true;
+      } catch (err) {
+        setMutationError(err as Error);
+        console.error('Error deleting product:', err);
+        return false;
+      }
+    },
+    [fetchProducts]
+  );
+
+  return {
+    products,
+    loading,
+    error,
+    mutationError,
+    clearMutationError,
+    refetch: fetchProducts,
+    addProduct,
+    editProduct,
+    removeProduct,
+  };
 };

@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
+import { auditService } from '../services/auditService';
 import SwitchUserModal from './SwitchUserModal';
 
 interface ProtectedRouteProps {
@@ -8,11 +9,43 @@ interface ProtectedRouteProps {
   allowedRoles?: string[];
 }
 
+export function getDefaultRouteForRole(role?: string | null): string {
+  const normalized = (role || '').trim().toLowerCase();
+  if (normalized === 'caixa') return '/pos';
+  if (normalized === 'produção' || normalized === 'producao') return '/production';
+  return '/dashboard';
+}
+
 const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ children, allowedRoles }) => {
   const { user, loading, hasRole } = useAuth();
   const location = useLocation();
   const navigate = useNavigate();
   const [showSwitchModal, setShowSwitchModal] = useState(false);
+  const loggedPathRef = useRef<string | null>(null);
+
+  const isRoleAllowed = (() => {
+    if (!allowedRoles || allowedRoles.length === 0) return true;
+    if (!user) return false;
+    if (hasRole(allowedRoles)) return true;
+    const userRoleLower = (user.role || '').trim().toLowerCase();
+    return allowedRoles.some((r) => r.trim().toLowerCase() === userRoleLower);
+  })();
+
+  useEffect(() => {
+    if (!loading && user && allowedRoles && allowedRoles.length > 0 && !isRoleAllowed) {
+      const key = `${user.id}:${location.pathname}`;
+      if (loggedPathRef.current !== key) {
+        loggedPathRef.current = key;
+        void auditService.logSecurityEvent(
+          'UNAUTHORIZED_ACCESS',
+          'route',
+          location.pathname,
+          { role: user.role, pathname: location.pathname },
+          user.id
+        );
+      }
+    }
+  }, [loading, user, allowedRoles, isRoleAllowed, location.pathname]);
 
   if (loading) {
     return (
@@ -29,7 +62,7 @@ const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ children, allowedRoles 
     return <Navigate to="/login" state={{ from: location }} replace />;
   }
 
-  if (allowedRoles && allowedRoles.length > 0 && !hasRole(allowedRoles)) {
+  if (!isRoleAllowed) {
     return (
       <div className="flex h-screen w-full items-center justify-center bg-gray-50 dark:bg-background-dark p-6">
         <div className="max-w-md w-full bg-white dark:bg-surface-dark border border-gray-200 dark:border-white/10 rounded-2xl p-8 shadow-xl text-center">
@@ -42,7 +75,7 @@ const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ children, allowedRoles 
           </h2>
 
           <p className="text-sm text-gray-600 dark:text-gray-400 mb-6 leading-relaxed">
-            Seu perfil atual (<span className="font-semibold text-primary">{user.role}</span>) não possui permissão para acessar esta área restrita ({allowedRoles.join(', ')}).
+            Seu perfil atual (<span className="font-semibold text-primary">{user.role}</span>) não possui permissão para acessar esta área do sistema.
           </p>
 
           <div className="p-4 rounded-xl bg-gray-100 dark:bg-black/20 border border-gray-200/60 dark:border-white/5 mb-6 text-left flex items-center gap-3">
@@ -57,16 +90,18 @@ const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ children, allowedRoles 
 
           <div className="flex flex-col gap-2.5">
             <button
+              type="button"
               onClick={() => setShowSwitchModal(true)}
-              className="w-full py-3 px-4 bg-primary text-gray-900 dark:text-black font-bold rounded-xl hover:opacity-90 transition-opacity flex items-center justify-center gap-2 shadow-sm"
+              className="w-full py-3 px-4 bg-primary text-gray-900 dark:text-black font-bold rounded-xl hover:opacity-90 transition-opacity flex items-center justify-center gap-2 shadow-sm cursor-pointer"
             >
               <span className="material-symbols-outlined text-lg">pin</span>
               Trocar de Operador (PIN)
             </button>
 
             <button
-              onClick={() => navigate(user.role === 'Caixa' ? '/pos' : user.role === 'Produção' ? '/production' : '/dashboard')}
-              className="w-full py-2.5 px-4 bg-gray-100 dark:bg-white/5 hover:bg-gray-200 dark:hover:bg-white/10 text-gray-700 dark:text-gray-300 font-semibold rounded-xl transition-colors text-sm"
+              type="button"
+              onClick={() => navigate(getDefaultRouteForRole(user.role), { replace: true })}
+              className="w-full py-2.5 px-4 bg-gray-100 dark:bg-white/5 hover:bg-gray-200 dark:hover:bg-white/10 text-gray-700 dark:text-gray-300 font-semibold rounded-xl transition-colors text-sm cursor-pointer"
             >
               Voltar para Área Permitida
             </button>

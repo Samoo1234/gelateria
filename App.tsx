@@ -1,7 +1,8 @@
 import React, { Suspense, lazy } from 'react';
 import { HashRouter, Routes, Route, Navigate } from 'react-router-dom';
-import { AuthProvider } from './contexts/AuthContext';
-import ProtectedRoute from './components/ProtectedRoute';
+import { AuthProvider, useAuth } from './contexts/AuthContext';
+import ProtectedRoute, { getDefaultRouteForRole } from './components/ProtectedRoute';
+import ErrorBoundary from './components/ErrorBoundary';
 
 const Login = lazy(() => import('./pages/Login'));
 const Dashboard = lazy(() => import('./pages/Dashboard'));
@@ -26,24 +27,25 @@ const PageLoader: React.FC = () => (
   </div>
 );
 
+const HomeRedirect: React.FC = () => {
+  const { user, loading } = useAuth();
+  if (loading) return <PageLoader />;
+  if (!user) return <Navigate to="/login" replace />;
+  return <Navigate to={getDefaultRouteForRole(user.role)} replace />;
+};
+
 const App: React.FC = () => {
   return (
     <AuthProvider>
       <HashRouter>
-        <Suspense fallback={<PageLoader />}>
-          <Routes>
-            {/* Rota Pública de Autenticação */}
-            <Route path="/login" element={<Login />} />
+        <ErrorBoundary>
+          <Suspense fallback={<PageLoader />}>
+            <Routes>
+              {/* Rota Pública de Autenticação */}
+              <Route path="/login" element={<Login />} />
 
-            {/* Rotas Protegidas por Perfil */}
-            <Route
-              path="/"
-              element={
-                <ProtectedRoute>
-                  <Navigate to="/dashboard" replace />
-                </ProtectedRoute>
-              }
-            />
+              {/* Rota Raiz por Perfil */}
+              <Route path="/" element={<HomeRedirect />} />
 
             <Route
               path="/dashboard"
@@ -147,7 +149,7 @@ const App: React.FC = () => {
             <Route
               path="/settings"
               element={
-                <ProtectedRoute allowedRoles={['Administrador', 'Gerente']}>
+                <ProtectedRoute allowedRoles={['Administrador']}>
                   <Settings />
                 </ProtectedRoute>
               }
@@ -155,8 +157,9 @@ const App: React.FC = () => {
 
             {/* Fallback */}
             <Route path="*" element={<Navigate to="/login" replace />} />
-          </Routes>
-        </Suspense>
+            </Routes>
+          </Suspense>
+        </ErrorBoundary>
       </HashRouter>
     </AuthProvider>
   );

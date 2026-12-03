@@ -3,6 +3,7 @@ import { Database } from '../lib/database.types';
 
 export type CashRegisterSessionRow = Database['public']['Tables']['cash_register_sessions']['Row'];
 export type CashMovementRow = Database['public']['Tables']['cash_movements']['Row'];
+export type CashMovementInputType = 'sangria' | 'suprimento' | 'BLEED' | 'SUPPLY';
 
 export interface SessionSummary {
   session: CashRegisterSessionRow;
@@ -10,6 +11,7 @@ export interface SessionSummary {
   totalSalesMoney: number;
   totalSalesCard: number;
   totalSalesPix: number;
+  totalSalesOther: number;
   totalSangrias: number;
   totalSuprimentos: number;
   expectedCashInDrawer: number;
@@ -17,14 +19,14 @@ export interface SessionSummary {
 
 export const cashRegisterService = {
   /**
-   * Obtém a sessão de caixa atualmente aberta para um terminal específico
+   * Obtém a sessão de caixa atualmente aberta para um terminal específico.
    */
   async getCurrentSession(terminalId: string): Promise<CashRegisterSessionRow | null> {
     const { data, error } = await supabase
       .from('cash_register_sessions')
       .select('*')
       .eq('terminal_id', terminalId)
-      .eq('status', 'open')
+      .eq('status', 'OPEN')
       .order('opened_at', { ascending: false })
       .limit(1)
       .maybeSingle();
@@ -38,202 +40,109 @@ export const cashRegisterService = {
   },
 
   /**
-   * Abre uma nova sessão de caixa com fundo de troco inicial
+   * Abre uma nova sessão de caixa de forma atômica via RPC.
    */
   async openSession(
     terminalId: string,
-    employeeId: string,
+    _employeeId: string,
     initialAmount: number,
     notes?: string
   ): Promise<CashRegisterSessionRow> {
-    // Verifica se já existe caixa aberto no terminal
-    const current = await this.getCurrentSession(terminalId);
-    if (current) {
-      throw new Error('Já existe uma sessão de caixa aberta para este terminal.');
-    }
-
-    const { data, error } = await supabase
-      .from('cash_register_sessions')
-      .insert({
-        terminal_id: terminalId,
-        employee_id: employeeId,
-        initial_amount: Number(initialAmount.toFixed(2)),
-        status: 'open',
-        opened_at: new Date().toISOString(),
-        notes: notes || null
-      })
-      .select()
-      .single();
+    const { data, error } = await supabase.rpc('open_cash_session', {
+      p_terminal_id: terminalId,
+      p_initial_amount: Number(initialAmount.toFixed(2)),
+      p_notes: notes?.trim() || undefined,
+    });
 
     if (error) {
       console.error('Erro ao abrir caixa:', error);
       throw new Error(error.message || 'Falha ao registrar abertura de caixa.');
     }
 
-    // Registra suprimento inicial de fundo de troco como histórico
-    if (initialAmount > 0) {
-      await this.addCashMovement(
-        data.id,
-        employeeId,
-        'suprimento',
-        initialAmount,
-        'Fundo de troco inicial (Abertura)'
-      );
-    }
-
-    return data;
+    return data as unknown as CashRegisterSessionRow;
   },
 
   /**
-   * Registra movimentação de dinheiro no caixa (sangria ou suprimento)
+   * Registra movimentação de dinheiro no caixa (sangria ou suprimento) via RPC atômica.
    */
   async addCashMovement(
     sessionId: string,
-    employeeId: string | null,
-    movementType: 'sangria' | 'suprimento',
+    _employeeId: string | null,
+    movementType: CashMovementInputType,
     amount: number,
     reason: string
   ): Promise<CashMovementRow> {
     if (!reason || reason.trim() === '') {
       throw new Error('A justificativa da movimentação é obrigatória.');
     }
-    if (amount <= 0) {
+    if (!Number.isFinite(amount) || amount <= 0) {
       throw new Error('O valor da movimentação deve ser maior que zero.');
     }
 
-    const { data, error } = await supabase
-      .from('cash_movements')
-      .insert({
-        session_id: sessionId,
-        employee_id: employeeId,
-        movement_type: movementType,
-        amount: Number(amount.toFixed(2)),
-        reason: reason.trim()
-      })
-      .select()
-      .single();
+    const normalizedType =
+      movementType === 'sangria' || movementType === 'BLEED' ? 'BLEED' : 'SUPPLY';
+
+    const { data, error } = await supabase.rpc('add_cash_movement', {
+      p_session_id: sessionId,
+      p_movement_type: normalizedType,
+      p_amount: Number(amount.toFixed(2)),
+      p_reason: reason.trim(),
+    });
 
     if (error) {
       console.error('Erro ao registrar sangria/suprimento:', error);
       throw new Error(error.message || 'Falha ao registrar movimentação.');
     }
 
-    return data;
+    return data as unknown as CashMovementRow;
   },
 
   /**
-   * Calcula o resumo financeiro da sessão (vendas, sangrias, suprimentos e dinheiro em gaveta)
+   * Obtém o resumo financeiro agregado da sessão diretamente do PostgreSQL.
    */
   async getSessionSummary(sessionId: string): Promise<SessionSummary> {
-    // 1. Busca dados da sessão
-    const { data: session, error: sessErr } = await supabase
-      .from('cash_register_sessions')
-      .select('*')
-      .eq('id', sessionId)
-      .single();
-
-    if (sessErr || !session) {
-      throw new Error('Sessão de caixa não encontrada.');
-    }
-
-    // 2. Busca movimentações (sangrias e suprimentos)
-    const { data: movements, error: movErr } = await supabase
-      .from('cash_movements')
-      .select('*')
-      .eq('session_id', sessionId);
-
-    if (movErr) {
-      console.error('Erro ao buscar movimentações da sessão:', movErr);
-    }
-
-    // 3. Busca vendas vinculadas a essa sessão
-    const { data: orders, error: ordErr } = await supabase
-      .from('orders')
-      .select(`
-        id,
-        order_payments(payment_method, amount)
-      `)
-      .eq('session_id', sessionId);
-
-    if (ordErr) {
-      console.error('Erro ao buscar vendas da sessão:', ordErr);
-    }
-
-    let totalSangrias = 0;
-    let totalSuprimentos = 0;
-
-    (movements || []).forEach(m => {
-      // Ignora o suprimento de abertura para não duplicar com initial_amount
-      if (m.movement_type === 'sangria') {
-        totalSangrias += Number(m.amount);
-      } else if (m.movement_type === 'suprimento' && !m.reason.includes('Fundo de troco inicial')) {
-        totalSuprimentos += Number(m.amount);
-      }
+    const { data, error } = await supabase.rpc('get_cash_session_summary', {
+      p_session_id: sessionId,
     });
 
-    let totalSalesMoney = 0;
-    let totalSalesCard = 0;
-    let totalSalesPix = 0;
+    if (error || !data) {
+      console.error('Erro ao carregar resumo da sessão de caixa:', error);
+      throw new Error(error?.message || 'Falha ao carregar resumo da sessão de caixa.');
+    }
 
-    (orders || []).forEach(order => {
-      (order.order_payments || []).forEach((p: any) => {
-        const amt = Number(p.amount);
-        if (p.payment_method === 'money') {
-          totalSalesMoney += amt;
-        } else if (p.payment_method === 'pix') {
-          totalSalesPix += amt;
-        } else {
-          totalSalesCard += amt;
-        }
-      });
-    });
-
-    const initialAmount = Number(session.initial_amount);
-    const expectedCashInDrawer = initialAmount + totalSuprimentos + totalSalesMoney - totalSangrias;
-
+    const raw = data as Record<string, any>;
     return {
-      session,
-      initialAmount,
-      totalSalesMoney: Number(totalSalesMoney.toFixed(2)),
-      totalSalesCard: Number(totalSalesCard.toFixed(2)),
-      totalSalesPix: Number(totalSalesPix.toFixed(2)),
-      totalSangrias: Number(totalSangrias.toFixed(2)),
-      totalSuprimentos: Number(totalSuprimentos.toFixed(2)),
-      expectedCashInDrawer: Number(expectedCashInDrawer.toFixed(2)),
+      session: raw.session as CashRegisterSessionRow,
+      initialAmount: Number(raw.initialAmount ?? 0),
+      totalSalesMoney: Number(raw.totalSalesMoney ?? 0),
+      totalSalesCard: Number(raw.totalSalesCard ?? 0),
+      totalSalesPix: Number(raw.totalSalesPix ?? 0),
+      totalSalesOther: Number(raw.totalSalesOther ?? 0),
+      totalSangrias: Number(raw.totalSangrias ?? 0),
+      totalSuprimentos: Number(raw.totalSuprimentos ?? 0),
+      expectedCashInDrawer: Number(raw.expectedCashInDrawer ?? 0),
     };
   },
 
   /**
-   * Encerra a sessão de caixa com conferência cega/assistida e registro da diferença
+   * Encerra a sessão de caixa atomicamente via RPC no PostgreSQL.
    */
   async closeSession(
     sessionId: string,
     closingActualAmount: number,
     notes?: string
   ): Promise<CashRegisterSessionRow> {
-    const summary = await this.getSessionSummary(sessionId);
-    const expected = summary.expectedCashInDrawer;
-    const difference = Number((closingActualAmount - expected).toFixed(2));
-
-    const { data, error } = await supabase
-      .from('cash_register_sessions')
-      .update({
-        status: 'closed',
-        closed_at: new Date().toISOString(),
-        closing_expected_amount: expected,
-        closing_actual_amount: Number(closingActualAmount.toFixed(2)),
-        difference,
-        notes: notes || null
-      })
-      .eq('id', sessionId)
-      .select()
-      .single();
+    const { data, error } = await supabase.rpc('close_cash_session', {
+      p_session_id: sessionId,
+      p_closing_actual_amount: Number(closingActualAmount.toFixed(2)),
+      p_notes: notes?.trim() || undefined,
+    });
 
     if (error) {
       console.error('Erro ao fechar caixa:', error);
       throw new Error(error.message || 'Falha ao encerrar sessão de caixa.');
     }
 
-    return data;
-  }
+    return data as unknown as CashRegisterSessionRow;
+  },
 };

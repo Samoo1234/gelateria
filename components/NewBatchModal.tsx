@@ -5,14 +5,16 @@ import { useAuth } from '../contexts/AuthContext';
 import { auditService } from '../services/auditService';
 import {
   calculateFormulation,
+  convertQuantityUnit,
   diagnoseRecipe,
   formatPtBrStock,
-  extractTechnicalProfile
+  extractTechnicalProfile,
 } from '../services/formulationEngine';
 import {
   FormulationIngredientItem,
   FormulationTargets,
-  TargetDiagnostic
+  TargetDiagnostic,
+  UnitType,
 } from '../types';
 
 interface NewBatchModalProps {
@@ -31,102 +33,169 @@ const NewBatchModal: React.FC<NewBatchModalProps> = ({ isOpen, onClose, onCreate
   const [fetchingRecipes, setFetchingRecipes] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Estados para autorização explícita de desvio técnico
   const [authorizeDeviation, setAuthorizeDeviation] = useState(false);
   const [managerPin, setManagerPin] = useState('');
   const [deviationReason, setDeviationReason] = useState('');
 
   useEffect(() => {
-    if (isOpen) {
-      loadRecipes();
-    }
-  }, [isOpen]);
+    if (!isOpen) return;
 
-  const loadRecipes = async () => {
-    setFetchingRecipes(true);
+    setAuthorizeDeviation(false);
+    setManagerPin('');
+    setDeviationReason('');
+    setNotes('');
     setError(null);
-    try {
-      const data = await productionService.getRecipesForProduction();
-      setRecipes(data);
-      if (data.length > 0) {
-        setSelectedRecipeId(data[0].id);
-        setPlannedQuantity(Number(data[0].yield || 10));
+
+    const loadRecipes = async () => {
+      setFetchingRecipes(true);
+      try {
+        const data = await productionService.getRecipesForProduction();
+        setRecipes(data);
+        if (data.length > 0) {
+          setSelectedRecipeId(data[0].id);
+          setPlannedQuantity(Number(data[0].yield ?? 10));
+        } else {
+          setSelectedRecipeId('');
+        }
+      } catch (err: any) {
+        setError(err.message || 'Erro ao carregar receitas.');
+      } finally {
+        setFetchingRecipes(false);
       }
-    } catch (err: any) {
-      setError(err.message || 'Erro ao carregar receitas.');
-    } finally {
-      setFetchingRecipes(false);
-    }
-  };
+    };
+
+    void loadRecipes();
+  }, [isOpen]);
 
   const selectedRecipe = recipes.find((r) => r.id === selectedRecipeId);
 
-  // Análise técnico-química da fórmula selecionada em tempo de execução
   const { metrics, diagnostics, realBaseMassKg } = useMemo(() => {
     if (!selectedRecipe || !selectedRecipe.recipe_items) {
       return { metrics: null, diagnostics: [] as TargetDiagnostic[], realBaseMassKg: 10 };
     }
 
-    const formulationItems: FormulationIngredientItem[] = selectedRecipe.recipe_items.map((it: any) => {
-      const profile = extractTechnicalProfile(it.ingredients?.ingredient_technical_profiles);
-      return {
-        ingredientId: it.ingredient_id,
-        ingredientName: it.ingredients?.name || 'Ingrediente',
-        quantity: Number(it.quantity || 0),
-        unit: it.unit,
-        costPerUnit: Number(it.ingredients?.cost_per_unit || 0),
-        isClosingIngredient: it.is_closing_ingredient,
-        profile
-      };
-    });
+    const formulationItems: FormulationIngredientItem[] = selectedRecipe.recipe_items.map(
+      (it: any) => {
+        const profile = extractTechnicalProfile(it.ingredients?.ingredient_technical_profiles);
+        return {
+          ingredientId: it.ingredient_id,
+          ingredientName: it.ingredients?.name || 'Ingrediente',
+          quantity: Number(it.quantity || 0),
+          unit: it.unit,
+          baseUnit: it.ingredients?.unit,
+          costPerUnit: Number(it.ingredients?.cost_per_unit || 0),
+          isClosingIngredient: it.is_closing_ingredient,
+          profile,
+        };
+      }
+    );
 
     const targetG = Number(selectedRecipe.target_weight_g || 10000);
     const m = calculateFormulation(formulationItems, targetG);
 
     const targets: FormulationTargets = {
       targetWeightG: targetG,
-      fatPct: selectedRecipe.target_fat_pct ? { target: Number(selectedRecipe.target_fat_pct), tolerance: Number(selectedRecipe.fat_tolerance_pct || 1.0) } : undefined,
-      msnfPct: selectedRecipe.target_msnf_pct ? { target: Number(selectedRecipe.target_msnf_pct), tolerance: Number(selectedRecipe.msnf_tolerance_pct || 1.0) } : undefined,
-      sugarPct: selectedRecipe.target_sugar_pct ? { target: Number(selectedRecipe.target_sugar_pct), tolerance: Number(selectedRecipe.sugar_tolerance_pct || 1.5) } : undefined,
-      totalSolidsPct: selectedRecipe.target_total_solids_pct ? { target: Number(selectedRecipe.target_total_solids_pct), tolerance: Number(selectedRecipe.solids_tolerance_pct || 2.0) } : undefined,
-      pod: selectedRecipe.target_pod ? { target: Number(selectedRecipe.target_pod), tolerance: Number(selectedRecipe.pod_tolerance || 1.5) } : undefined,
-      pac: selectedRecipe.target_pac ? { target: Number(selectedRecipe.target_pac), tolerance: Number(selectedRecipe.pac_tolerance || 2.0) } : undefined,
+      fatPct:
+        selectedRecipe.target_fat_pct != null
+          ? {
+              target: Number(selectedRecipe.target_fat_pct),
+              tolerance: Number(selectedRecipe.fat_tolerance_pct ?? 1.0),
+            }
+          : undefined,
+      msnfPct:
+        selectedRecipe.target_msnf_pct != null
+          ? {
+              target: Number(selectedRecipe.target_msnf_pct),
+              tolerance: Number(selectedRecipe.msnf_tolerance_pct ?? 1.0),
+            }
+          : undefined,
+      sugarPct:
+        selectedRecipe.target_sugar_pct != null
+          ? {
+              target: Number(selectedRecipe.target_sugar_pct),
+              tolerance: Number(selectedRecipe.sugar_tolerance_pct ?? 1.5),
+            }
+          : undefined,
+      totalSolidsPct:
+        selectedRecipe.target_total_solids_pct != null
+          ? {
+              target: Number(selectedRecipe.target_total_solids_pct),
+              tolerance: Number(selectedRecipe.solids_tolerance_pct ?? 2.0),
+            }
+          : undefined,
+      pod:
+        selectedRecipe.target_pod != null
+          ? {
+              target: Number(selectedRecipe.target_pod),
+              tolerance: Number(selectedRecipe.pod_tolerance ?? 1.5),
+            }
+          : undefined,
+      pac:
+        selectedRecipe.target_pac != null
+          ? {
+              target: Number(selectedRecipe.target_pac),
+              tolerance: Number(selectedRecipe.pac_tolerance ?? 2.0),
+            }
+          : undefined,
     };
 
     const diag = diagnoseRecipe(m, targets);
-    const calculatedMassKg = m.totalMassG > 0 ? Number((m.totalMassG / 1000).toFixed(3)) : Number(selectedRecipe.yield || 10);
+    const calculatedMassKg =
+      m.totalMassG > 0
+        ? Number((m.totalMassG / 1000).toFixed(3))
+        : Number(selectedRecipe.yield ?? 10);
 
     return { metrics: m, diagnostics: diag, realBaseMassKg: calculatedMassKg };
   }, [selectedRecipe]);
 
-  // Se houver erro de dados técnicos (ex: falta de ficha técnica ou densidade de líquido), a batelada é terminantemente bloqueada
   const hasDataError = Boolean(
     !metrics ||
-    metrics.hasDataError ||
-    !metrics.isCalculationComplete ||
-    (metrics.dataErrors && metrics.dataErrors.length > 0)
+      metrics.hasDataError ||
+      !metrics.isCalculationComplete ||
+      (metrics.dataErrors && metrics.dataErrors.length > 0)
   );
 
-  // Escala efetiva baseada na massa REAL validada dos insumos da receita
-  const scaleRatio = !hasDataError && plannedQuantity > 0 && realBaseMassKg > 0 ? plannedQuantity / realBaseMassKg : 1;
+  const scaleRatio =
+    !hasDataError && plannedQuantity > 0 && realBaseMassKg > 0
+      ? plannedQuantity / realBaseMassKg
+      : 1;
 
-  // Verificação de desvios técnicos em relação às tolerâncias (apenas desvios mensuráveis)
-  const outOfBoundsDiagnostics = useMemo(() => {
-    return diagnostics.filter((d) => d.status === 'OUT_OF_BOUNDS');
-  }, [diagnostics]);
+  const outOfBoundsDiagnostics = useMemo(
+    () => diagnostics.filter((d) => d.status === 'OUT_OF_BOUNDS'),
+    [diagnostics]
+  );
 
-  const hasTechnicalDeviations = outOfBoundsDiagnostics.length > 0 || (metrics && !metrics.isBalanced && !hasDataError);
+  const hasTechnicalDeviations =
+    outOfBoundsDiagnostics.length > 0 || Boolean(metrics && !metrics.isBalanced && !hasDataError);
 
-  // Verifica se todos os ingredientes possuem estoque suficiente na proporção real
   const ingredientStatus = (selectedRecipe?.recipe_items || []).map((item: any) => {
-    const required = Number((item.quantity * scaleRatio).toFixed(3));
+    const profile = extractTechnicalProfile(item.ingredients?.ingredient_technical_profiles);
+    const stockUnit = (item.ingredients?.unit || item.unit) as UnitType;
+    const itemUnit = item.unit as UnitType;
+    const rawRequired = Number(item.quantity || 0) * scaleRatio;
+
+    const converted = convertQuantityUnit(
+      rawRequired,
+      itemUnit,
+      stockUnit,
+      profile?.density_g_ml
+    );
+
+    const requiredInStockUnit = converted.error
+      ? Number(rawRequired.toFixed(3))
+      : Number(converted.value.toFixed(3));
+    const displayUnit = converted.error ? itemUnit : stockUnit;
     const current = Number(item.ingredients?.current_stock || 0);
-    const hasStock = current >= required;
+    const hasStock = !converted.error && current >= requiredInStockUnit;
+
     return {
       ...item,
-      required,
+      required: requiredInStockUnit,
+      displayUnit,
       current,
+      stockUnit,
       hasStock,
+      conversionError: converted.error,
     };
   });
 
@@ -140,68 +209,79 @@ const NewBatchModal: React.FC<NewBatchModalProps> = ({ isOpen, onClose, onCreate
       setError('Selecione uma receita.');
       return;
     }
-    if (plannedQuantity <= 0) {
+    if (loading) return;
+    if (!Number.isFinite(plannedQuantity) || plannedQuantity <= 0) {
       setError('A quantidade planejada deve ser maior que zero.');
       return;
     }
 
-    // Bloqueio irrestrito quando faltarem dados cadastrais (erro de dados não contornável)
     if (hasDataError) {
-      setError(`Bloqueio de produção: a fórmula possui dados incompletos (${metrics?.dataErrors?.join(', ') || 'densidade ou ficha técnica ausente'}). Não é permitido iniciar batelada com dados desconhecidos.`);
+      setError(
+        `Bloqueio de produção: a fórmula possui dados incompletos (${
+          metrics?.dataErrors?.join(', ') || 'densidade ou ficha técnica ausente'
+        }). Não é permitido iniciar batelada com dados desconhecidos.`
+      );
       return;
-    }
-
-    // Se houver desvio técnico mensurável, exige autorização explícita com PIN gerencial
-    let authorizedByEmployeeId: string | null = null;
-    if (hasTechnicalDeviations) {
-      if (!authorizeDeviation) {
-        setError('Esta fórmula possui desvios técnicos fora das tolerâncias. Para prosseguir, marque a autorização de desvio.');
-        return;
-      }
-      if (!deviationReason.trim()) {
-        setError('Informe a justificativa técnica obrigatória para autorizar a produção com desvio.');
-        return;
-      }
-      if (!managerPin.trim()) {
-        setError('Informe o PIN de Gerente/Administrador para autorizar o lote.');
-        return;
-      }
-
-      // Validar PIN gerencial na tabela employees
-      try {
-        const { data: authEmployee, error: authError } = await supabase
-          .from('employees')
-          .select('id, name, role, status')
-          .eq('pin_code', managerPin.trim())
-          .eq('status', 'Active')
-          .single();
-
-        if (authError || !authEmployee) {
-          setError('PIN gerencial incorreto ou colaborador inativo.');
-          return;
-        }
-
-        const roleLower = (authEmployee.role || '').toLowerCase();
-        const isManagerOrAdmin = roleLower.includes('admin') || roleLower.includes('gerente');
-        if (!isManagerOrAdmin) {
-          setError('Apenas Gerentes ou Administradores podem autorizar bateladas fora da tolerância técnica.');
-          return;
-        }
-        authorizedByEmployeeId = authEmployee.id;
-      } catch (authErr: any) {
-        setError(authErr.message || 'Falha ao validar PIN gerencial.');
-        return;
-      }
     }
 
     setLoading(true);
     setError(null);
+
+    let authorizedByEmployeeId: string | null = null;
+    if (hasTechnicalDeviations) {
+      if (!authorizeDeviation) {
+        setLoading(false);
+        setError(
+          'Esta fórmula possui desvios técnicos fora das tolerâncias. Para prosseguir, marque a autorização de desvio.'
+        );
+        return;
+      }
+      if (!deviationReason.trim()) {
+        setLoading(false);
+        setError(
+          'Informe a justificativa técnica obrigatória para autorizar a produção com desvio.'
+        );
+        return;
+      }
+      if (!managerPin.trim()) {
+        setLoading(false);
+        setError('Informe o PIN de Gerente/Administrador para autorizar o lote.');
+        return;
+      }
+
+      try {
+        const { data: pinRes, error: authError } = await supabase.rpc('verify_manager_pin', {
+          p_pin: managerPin.trim(),
+        });
+
+        const parsed = pinRes as {
+          authorized?: boolean;
+          employee_id?: string;
+          error?: string;
+        } | null;
+        if (authError || !parsed?.authorized || !parsed.employee_id) {
+          setLoading(false);
+          setError(
+            parsed?.error || authError?.message || 'PIN gerencial incorreto ou não autorizado.'
+          );
+          return;
+        }
+        authorizedByEmployeeId = parsed.employee_id;
+      } catch (authErr: unknown) {
+        setLoading(false);
+        setError(
+          authErr instanceof Error ? authErr.message : 'Falha ao validar PIN gerencial.'
+        );
+        return;
+      }
+    }
+
     try {
       const deviationDetails = hasTechnicalDeviations
         ? {
             authorized: true,
             authorizedBy: authorizedByEmployeeId,
-            reason: deviationReason.trim()
+            reason: deviationReason.trim(),
           }
         : undefined;
 
@@ -209,11 +289,10 @@ const NewBatchModal: React.FC<NewBatchModalProps> = ({ isOpen, onClose, onCreate
         selectedRecipeId,
         plannedQuantity,
         user?.id,
-        notes || `Batelada iniciada por ${user?.name || 'Operador'}`,
+        notes.trim() || `Batelada iniciada por ${user?.name || 'Operador'}`,
         deviationDetails
       );
 
-      // Registrar evento de segurança e auditoria se houve autorização de desvio
       if (hasTechnicalDeviations && authorizedByEmployeeId) {
         await auditService.logSecurityEvent(
           'PRODUCTION_DEVIATION_AUTHORIZED',
@@ -229,10 +308,10 @@ const NewBatchModal: React.FC<NewBatchModalProps> = ({ isOpen, onClose, onCreate
               target: d.target,
               actual: d.actual,
               deviation: d.deviation,
-              tolerance: d.tolerance
+              tolerance: d.tolerance,
             })),
             reason: deviationReason.trim(),
-            authorizedBy: authorizedByEmployeeId
+            authorizedBy: authorizedByEmployeeId,
           },
           authorizedByEmployeeId
         );
@@ -248,7 +327,11 @@ const NewBatchModal: React.FC<NewBatchModalProps> = ({ isOpen, onClose, onCreate
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fade-in overflow-y-auto">
+    <div
+      role="dialog"
+      aria-modal="true"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fade-in overflow-y-auto"
+    >
       <div className="relative w-full max-w-2xl rounded-3xl bg-white dark:bg-surface-dark border border-gray-200 dark:border-white/10 p-6 sm:p-8 shadow-2xl my-6 max-h-[92vh] overflow-y-auto">
         {/* Header */}
         <div className="flex items-center justify-between pb-4 border-b border-gray-100 dark:border-white/5">
@@ -266,8 +349,10 @@ const NewBatchModal: React.FC<NewBatchModalProps> = ({ isOpen, onClose, onCreate
             </div>
           </div>
           <button
+            type="button"
             onClick={onClose}
-            className="size-8 rounded-full flex items-center justify-center text-gray-400 hover:text-gray-600 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-white/5 transition-colors"
+            disabled={loading}
+            className="size-8 rounded-full flex items-center justify-center text-gray-400 hover:text-gray-600 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-white/5 transition-colors disabled:opacity-40"
           >
             <span className="material-symbols-outlined text-lg">close</span>
           </button>
@@ -293,7 +378,7 @@ const NewBatchModal: React.FC<NewBatchModalProps> = ({ isOpen, onClose, onCreate
                 </div>
               ) : recipes.length === 0 ? (
                 <div className="h-11 flex items-center text-xs text-amber-500">
-                  Nenhuma fórmula técnica de fabricação cadastrada. Cadastre em /recipes.
+                  Nenhuma fórmula técnica de fabricação cadastrada. Cadastre em Receitas.
                 </div>
               ) : (
                 <select
@@ -301,7 +386,7 @@ const NewBatchModal: React.FC<NewBatchModalProps> = ({ isOpen, onClose, onCreate
                   onChange={(e) => {
                     setSelectedRecipeId(e.target.value);
                     const r = recipes.find((x) => x.id === e.target.value);
-                    if (r) setPlannedQuantity(Number(r.yield || 10));
+                    if (r) setPlannedQuantity(Number(r.yield ?? 10));
                     setAuthorizeDeviation(false);
                     setManagerPin('');
                     setDeviationReason('');
@@ -332,14 +417,12 @@ const NewBatchModal: React.FC<NewBatchModalProps> = ({ isOpen, onClose, onCreate
                   className="w-full h-11 pl-3 pr-10 rounded-xl bg-gray-50 dark:bg-black/20 border border-gray-200 dark:border-white/10 text-sm text-gray-900 dark:text-white font-bold focus:ring-2 focus:ring-primary focus:border-transparent outline-none"
                   required
                 />
-                <span className="absolute right-3 top-3 text-xs font-bold text-gray-400">
-                  KG
-                </span>
+                <span className="absolute right-3 top-3 text-xs font-bold text-gray-400">KG</span>
               </div>
             </div>
           </div>
 
-          {/* Painel de Validação Física: Massa Base vs Volume Planejado */}
+          {/* Painel de Validação Física */}
           <div className="p-3.5 rounded-2xl bg-gray-50 dark:bg-black/20 border border-gray-200 dark:border-white/10 text-xs space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-gray-500 dark:text-gray-400">
@@ -368,12 +451,16 @@ const NewBatchModal: React.FC<NewBatchModalProps> = ({ isOpen, onClose, onCreate
                 </h4>
                 <span
                   className={`text-[11px] font-bold px-2 py-0.5 rounded-full ${
-                    !hasTechnicalDeviations
+                    !hasTechnicalDeviations && !hasDataError
                       ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
                       : 'bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-300'
                   }`}
                 >
-                  {!hasTechnicalDeviations ? '✓ Fórmula Calibrada' : '⚠️ Fora da Tolerância'}
+                  {hasDataError
+                    ? 'Dados Pendentes'
+                    : !hasTechnicalDeviations
+                    ? '✓ Fórmula Calibrada'
+                    : '⚠️ Fora da Tolerância'}
                 </span>
               </div>
 
@@ -387,9 +474,7 @@ const NewBatchModal: React.FC<NewBatchModalProps> = ({ isOpen, onClose, onCreate
                       <span className="text-gray-400 text-[11px]">
                         Meta: {d.target} (±{d.tolerance})
                       </span>
-                      <strong className="text-gray-900 dark:text-white">
-                        Real: {d.actual}
-                      </strong>
+                      <strong className="text-gray-900 dark:text-white">Real: {d.actual}</strong>
                       <span
                         className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
                           d.status === 'OPTIMAL'
@@ -397,7 +482,7 @@ const NewBatchModal: React.FC<NewBatchModalProps> = ({ isOpen, onClose, onCreate
                             : d.status === 'ACCEPTABLE'
                             ? 'bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300'
                             : d.status === 'PENDING'
-                            ? 'bg-purple-100 text-purple-700 dark:bg-purple-900/40 dark:text-purple-300'
+                            ? 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
                             : 'bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300'
                         }`}
                       >
@@ -416,7 +501,7 @@ const NewBatchModal: React.FC<NewBatchModalProps> = ({ isOpen, onClose, onCreate
             </div>
           )}
 
-          {/* Bloqueio Explícito por Erro de Dados Técnicos Incompletos */}
+          {/* Bloqueio Explícito por Erro de Dados */}
           {hasDataError && (
             <div className="p-4 rounded-2xl bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-800/40 space-y-2">
               <div className="flex items-start gap-2.5 text-xs text-red-800 dark:text-red-300">
@@ -424,9 +509,13 @@ const NewBatchModal: React.FC<NewBatchModalProps> = ({ isOpen, onClose, onCreate
                   block
                 </span>
                 <div>
-                  <p className="font-bold text-sm">Bloqueio de Produção: Dados Técnicos Incompletos</p>
+                  <p className="font-bold text-sm">
+                    Bloqueio de Produção: Dados Técnicos Incompletos
+                  </p>
                   <p className="mt-0.5 opacity-90">
-                    Não é permitido escalar nem iniciar a produção desta fórmula porque existem erros de dados (ficha técnica ou densidade necessária ausente). Erros de dados não podem ser liberados por autorização excepcional de desvio.
+                    Não é permitido escalar nem iniciar a produção desta fórmula porque existem
+                    erros de dados (ficha técnica ou densidade necessária ausente). Erros de dados
+                    não podem ser liberados por autorização excepcional de desvio.
                   </p>
                   {metrics?.dataErrors && metrics.dataErrors.length > 0 && (
                     <ul className="list-disc list-inside mt-2 space-y-1 font-mono text-[11px]">
@@ -440,7 +529,7 @@ const NewBatchModal: React.FC<NewBatchModalProps> = ({ isOpen, onClose, onCreate
             </div>
           )}
 
-          {/* Autorização Obrigatória de Desvio Técnico (Válida SOMENTE para desvio mensurável com dados completos) */}
+          {/* Autorização Obrigatória de Desvio Técnico */}
           {hasTechnicalDeviations && !hasDataError && (
             <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/40 space-y-3">
               <div className="flex items-start gap-2.5 text-xs text-amber-800 dark:text-amber-300">
@@ -450,7 +539,9 @@ const NewBatchModal: React.FC<NewBatchModalProps> = ({ isOpen, onClose, onCreate
                 <div>
                   <p className="font-bold text-sm">Liberação Controlada de Batelada com Desvio</p>
                   <p className="mt-0.5 opacity-90">
-                    A fórmula selecionada possui parâmetros fora das especificações (ex: teor de gordura ou balanço de massa). Para liberar a pesagem e fabricação, é obrigatória a autorização de um Gerente ou Administrador, com registro no log de auditoria.
+                    A fórmula selecionada possui parâmetros fora das especificações (ex: teor de
+                    gordura ou balanço de massa). Para liberar a pesagem e fabricação, é obrigatória
+                    a autorização de um Gerente ou Administrador, com registro no log de auditoria.
                   </p>
                 </div>
               </div>
@@ -516,9 +607,7 @@ const NewBatchModal: React.FC<NewBatchModalProps> = ({ isOpen, onClose, onCreate
                     : 'bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-300'
                 }`}
               >
-                {allIngredientsAvailable
-                  ? '✓ Estoque Suficiente'
-                  : '⚠️ Insumos insuficientes'}
+                {allIngredientsAvailable ? '✓ Estoque Suficiente' : '⚠️ Insumos insuficientes'}
               </span>
             </div>
 
@@ -539,19 +628,30 @@ const NewBatchModal: React.FC<NewBatchModalProps> = ({ isOpen, onClose, onCreate
                           {item.ingredients?.name || 'Ingrediente'}
                         </p>
                         <p className="text-[10px] text-gray-400">
-                          Disponível: {formatPtBrStock(item.current, item.unit)}
+                          Disponível: {formatPtBrStock(item.current, item.stockUnit)}
                         </p>
                       </div>
                     </div>
 
                     <div className="text-right">
                       <p className="font-mono font-bold text-gray-900 dark:text-white">
-                        {formatPtBrStock(item.required, item.unit, true)}
+                        {formatPtBrStock(item.required, item.displayUnit, true)}
                       </p>
-                      {!item.hasStock && (
+                      {item.conversionError ? (
                         <p className="text-[10px] font-semibold text-red-500">
-                          Falta {formatPtBrStock(item.required - item.current, item.unit, true)}
+                          {item.conversionError}
                         </p>
+                      ) : (
+                        !item.hasStock && (
+                          <p className="text-[10px] font-semibold text-red-500">
+                            Falta{' '}
+                            {formatPtBrStock(
+                              item.required - item.current,
+                              item.displayUnit,
+                              true
+                            )}
+                          </p>
+                        )
                       )}
                     </div>
                   </div>
@@ -579,13 +679,20 @@ const NewBatchModal: React.FC<NewBatchModalProps> = ({ isOpen, onClose, onCreate
             <button
               type="button"
               onClick={onClose}
+              disabled={loading}
               className="px-4 py-2.5 rounded-xl border border-gray-200 dark:border-white/10 text-xs font-bold text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-white/5 transition-colors"
             >
               Cancelar
             </button>
             <button
               type="submit"
-              disabled={loading || recipes.length === 0 || hasDataError || (hasTechnicalDeviations && (!authorizeDeviation || !managerPin.trim() || !deviationReason.trim()))}
+              disabled={
+                loading ||
+                recipes.length === 0 ||
+                hasDataError ||
+                (hasTechnicalDeviations &&
+                  (!authorizeDeviation || !managerPin.trim() || !deviationReason.trim()))
+              }
               className="px-6 py-2.5 rounded-xl bg-primary text-gray-900 dark:text-black text-xs font-bold hover:opacity-90 transition-opacity disabled:opacity-50 flex items-center gap-2 shadow-sm"
             >
               {loading ? (

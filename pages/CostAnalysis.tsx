@@ -1,20 +1,20 @@
 import React, { useState, useEffect } from 'react';
 import Layout from '../components/Layout';
 import { getRecipes } from '../services/recipeService';
-import { getProducts } from '../services/productService';
+import { getProductsWithCost } from '../services/productService';
 import { calculatePricingMetrics } from '../services/formulationEngine';
-import { RECIPES as STATIC_RECIPES, PRODUCTS as STATIC_PRODUCTS } from '../constants';
-import { 
-  PieChart, 
-  Pie, 
-  Cell, 
-  BarChart, 
-  Bar, 
-  XAxis, 
-  YAxis, 
-  Tooltip, 
-  ResponsiveContainer 
+import {
+  PieChart,
+  Pie,
+  Cell,
+  BarChart,
+  Bar,
+  XAxis,
+  YAxis,
+  Tooltip,
+  ResponsiveContainer,
 } from 'recharts';
+import { AlertCircle, RefreshCw } from 'lucide-react';
 
 interface ProductCostAnalysisItem {
   id: string;
@@ -37,25 +37,24 @@ const CostAnalysis: React.FC = () => {
     const [analysisItems, setAnalysisItems] = useState<ProductCostAnalysisItem[]>([]);
     const [manufacturingFormulas, setManufacturingFormulas] = useState<any[]>([]);
     const [loading, setLoading] = useState(true);
+    const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
     const formatCurrency = (value: number) => {
         return `R$ ${value.toFixed(2).replace('.', ',')}`;
     };
 
     useEffect(() => {
-        loadData();
+        void loadData();
     }, []);
 
     const loadData = async () => {
         try {
             setLoading(true);
-            const [dbRecipes, dbProducts] = await Promise.all([
-                getRecipes().catch(() => null),
-                getProducts().catch(() => null)
+            setErrorMsg(null);
+            const [recipes, products] = await Promise.all([
+                getRecipes(),
+                getProductsWithCost()
             ]);
-
-            const recipes = dbRecipes && dbRecipes.length > 0 ? dbRecipes : STATIC_RECIPES;
-            const products = dbProducts && dbProducts.length > 0 ? dbProducts : STATIC_PRODUCTS;
 
             // Fórmulas de Fabricação (Calda por kg)
             const mfg = (recipes || []).filter((r: any) => r.recipe_type === 'MANUFACTURING');
@@ -64,15 +63,9 @@ const CostAnalysis: React.FC = () => {
             // Análise de Produtos Comerciais (por unidade vendida)
             const commercialRecipes = (recipes || []).filter((r: any) => r.recipe_type !== 'MANUFACTURING');
 
-            const analyzed: ProductCostAnalysisItem[] = (products || []).map((product: any) => {
-                const rec = commercialRecipes.find((r: any) => r.product_id === product.id || r.productId === product.id);
-                
-                // Se for picolé, adiciona custo de embalagem/palito (R$ 0,14) conforme planilha
-                const isPicole = product.name?.toLowerCase().includes('picolé') || product.category?.toLowerCase().includes('picolé');
-                const additionalCost = isPicole ? 0.14 : 0;
-
-                const baseCost = rec ? (Number(rec.total_cost || rec.totalCost || 0)) : (product.cost || 0);
-                const totalCost = baseCost + additionalCost;
+            const analyzed: ProductCostAnalysisItem[] = (products || []).map((product) => {
+                const rec = commercialRecipes.find((r: any) => r.product_id === product.id);
+                const totalCost = rec ? Number(rec.total_cost || 0) : Number(product.total_cost || 0);
                 const price = Number(product.price || 0);
 
                 const metrics = calculatePricingMetrics(totalCost, price);
@@ -80,7 +73,7 @@ const CostAnalysis: React.FC = () => {
                 return {
                     id: product.id,
                     name: product.name,
-                    category: product.category || 'Geral',
+                    category: product.category_name || 'Geral',
                     cost: metrics.cost,
                     price: metrics.price,
                     multiplier: metrics.multiplier,
@@ -94,6 +87,8 @@ const CostAnalysis: React.FC = () => {
 
             setAnalysisItems(analyzed);
         } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Erro ao carregar análise de custos.';
+            setErrorMsg(msg);
             console.error('Erro ao carregar análise de custos:', err);
         } finally {
             setLoading(false);
@@ -119,9 +114,12 @@ const CostAnalysis: React.FC = () => {
         ? analysisItems.reduce((max, p) => p.profit > max.profit ? p : max)
         : null;
 
-    const leastProfitable = analysisItems.length > 0
-        ? analysisItems.reduce((min, p) => p.profit < min.profit ? p : min)
-        : null;
+    const pricedItems = analysisItems.filter(p => p.price > 0);
+    const leastProfitable = pricedItems.length > 0
+        ? pricedItems.reduce((min, p) => p.margin < min.margin ? p : min)
+        : (analysisItems.length > 0
+            ? analysisItems.reduce((min, p) => p.margin < min.margin ? p : min)
+            : null);
 
     // Pie chart data
     const marginDistribution = [
@@ -160,7 +158,23 @@ const CostAnalysis: React.FC = () => {
                                 Análise financeira precisa discriminando <strong>Multiplicador</strong>, <strong>Markup</strong> e <strong>Margem Real</strong>, sem misturar bases de cálculo.
                             </p>
                         </div>
+
+                        <button
+                            onClick={() => void loadData()}
+                            disabled={loading}
+                            className="flex items-center gap-2 px-4 h-10 rounded-xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-surface-dark hover:bg-gray-50 dark:hover:bg-gray-800 text-sm font-bold transition-all shadow-sm cursor-pointer disabled:opacity-50"
+                        >
+                            <RefreshCw className={`size-4 ${loading ? 'animate-spin text-primary' : ''}`} />
+                            <span>Atualizar</span>
+                        </button>
                     </div>
+
+                    {errorMsg && (
+                        <div className="flex items-center gap-2.5 p-4 rounded-2xl bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-800 text-red-700 dark:text-red-300 text-sm font-bold">
+                            <AlertCircle className="size-5 shrink-0" />
+                            <span>{errorMsg}</span>
+                        </div>
+                    )}
 
                     {/* Stats Grid */}
                     <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
@@ -260,7 +274,7 @@ const CostAnalysis: React.FC = () => {
                                         ))}
                                     </Pie>
                                     <Tooltip
-                                        formatter={(val: number) => [`${val} produtos`, 'Total']}
+                                        formatter={(val) => [`${Number(val ?? 0)} produtos`, 'Total']}
                                         contentStyle={{ backgroundColor: '#18181b', borderRadius: '12px', border: 'none', color: '#fff' }}
                                     />
                                 </PieChart>
@@ -286,7 +300,7 @@ const CostAnalysis: React.FC = () => {
                                     <YAxis stroke="#9ca3af" fontSize={11} axisLine={false} tickLine={false} />
                                     <Tooltip
                                         contentStyle={{ backgroundColor: '#18181b', borderRadius: '12px', border: 'none', color: '#fff' }}
-                                        formatter={(value: number) => formatCurrency(value)}
+                                        formatter={(value) => formatCurrency(Number(value ?? 0))}
                                     />
                                     <Bar dataKey="profit" fill="#10b981" radius={[8, 8, 0, 0]} barSize={36} />
                                 </BarChart>

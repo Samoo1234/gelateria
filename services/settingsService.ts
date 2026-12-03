@@ -1,115 +1,101 @@
 import { supabase } from '../lib/supabase';
-import { Database } from '../lib/database.types';
 
-type Setting = Database['public']['Tables']['settings']['Row'];
-type SettingUpdate = Database['public']['Tables']['settings']['Update'];
-
-// Get all settings as key-value object
-export async function getSettings() {
-    const { data, error } = await supabase
-        .from('settings')
-        .select('*')
-        .order('key');
-
-    if (error) throw error;
-
-    // Convert array to object for easier access
-    const settingsObj: Record<string, any> = {};
-    data?.forEach(setting => {
-        let value = setting.value;
-
-        // Parse value based on data type
-        if (setting.data_type === 'number') {
-            value = parseFloat(value || '0');
-        } else if (setting.data_type === 'boolean') {
-            value = value === 'true';
-        } else if (setting.data_type === 'json') {
-            try {
-                value = JSON.parse(value || '{}');
-            } catch {
-                value = {};
-            }
-        }
-
-        settingsObj[setting.key] = value;
-    });
-
-    return settingsObj;
+function serializeSettingValue(value: unknown): { value: string; data_type: string } {
+  if (typeof value === 'boolean') {
+    return { value: value ? 'true' : 'false', data_type: 'boolean' };
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return { value: String(value), data_type: 'number' };
+  }
+  if (typeof value === 'object' && value !== null) {
+    return { value: JSON.stringify(value), data_type: 'json' };
+  }
+  return { value: value === null || value === undefined ? '' : String(value), data_type: 'string' };
 }
 
-// Get single setting by key
-export async function getSetting(key: string) {
-    const { data, error } = await supabase
-        .from('settings')
-        .select('*')
-        .eq('key', key)
-        .single();
-
-    if (error) throw error;
-
-    let value = data.value;
-
-    // Parse value based on data type
-    if (data.data_type === 'number') {
-        value = parseFloat(value || '0');
-    } else if (data.data_type === 'boolean') {
-        value = value === 'true';
-    } else if (data.data_type === 'json') {
-        try {
-            value = JSON.parse(value || '{}');
-        } catch {
-            value = {};
-        }
+function parseSettingValue(rawValue: string | null, dataType: string | null): unknown {
+  if (dataType === 'number') {
+    const num = parseFloat(rawValue || '0');
+    return Number.isFinite(num) ? num : 0;
+  }
+  if (dataType === 'boolean') {
+    return rawValue === 'true';
+  }
+  if (dataType === 'json') {
+    try {
+      return JSON.parse(rawValue || '{}');
+    } catch {
+      return {};
     }
-
-    return value;
+  }
+  return rawValue ?? '';
 }
 
-// Update setting
-export async function updateSetting(key: string, value: any) {
-    let stringValue = value;
+export async function getSettings(): Promise<Record<string, any>> {
+  const { data, error } = await supabase
+    .from('settings')
+    .select('key, value, data_type')
+    .order('key');
 
-    // Convert value to string based on type
-    if (typeof value === 'object') {
-        stringValue = JSON.stringify(value);
-    } else {
-        stringValue = String(value);
-    }
+  if (error) throw new Error(error.message || 'Falha ao carregar configurações.');
 
-    const { data, error } = await supabase
-        .from('settings')
-        .update({ value: stringValue })
-        .eq('key', key)
-        .select()
-        .single();
+  const settingsObj: Record<string, any> = {};
+  (data || []).forEach((setting) => {
+    settingsObj[setting.key] = parseSettingValue(setting.value, setting.data_type);
+  });
 
-    if (error) throw error;
-    return data;
+  return settingsObj;
 }
 
-// Update multiple settings
-export async function updateSettings(settings: Record<string, any>) {
-    const updates = Object.entries(settings).map(([key, value]) => {
-        let stringValue = value;
-        if (typeof value === 'object') {
-            stringValue = JSON.stringify(value);
-        } else {
-            stringValue = String(value);
-        }
+export async function getSetting(key: string): Promise<any> {
+  const { data, error } = await supabase
+    .from('settings')
+    .select('value, data_type')
+    .eq('key', key)
+    .maybeSingle();
 
-        return supabase
-            .from('settings')
-            .update({ value: stringValue })
-            .eq('key', key);
-    });
+  if (error) throw new Error(error.message || 'Falha ao carregar configuração.');
+  if (!data) return null;
 
-    const results = await Promise.all(updates);
+  return parseSettingValue(data.value, data.data_type);
+}
 
-    // Check for errors
-    const errors = results.filter(r => r.error);
-    if (errors.length > 0) {
-        throw errors[0].error;
-    }
+export async function updateSetting(key: string, value: unknown) {
+  const serialized = serializeSettingValue(value);
 
-    return true;
+  const { data, error } = await supabase
+    .from('settings')
+    .upsert(
+      {
+        key,
+        value: serialized.value,
+        data_type: serialized.data_type,
+      },
+      { onConflict: 'key' }
+    )
+    .select()
+    .single();
+
+  if (error) throw new Error(error.message || 'Falha ao salvar configuração.');
+  return data;
+}
+
+export async function updateSettings(settings: Record<string, unknown>): Promise<boolean> {
+  const rows = Object.entries(settings).map(([key, value]) => {
+    const serialized = serializeSettingValue(value);
+    return {
+      key,
+      value: serialized.value,
+      data_type: serialized.data_type,
+    };
+  });
+
+  if (rows.length === 0) return true;
+
+  const { error } = await supabase
+    .from('settings')
+    .upsert(rows, { onConflict: 'key' });
+
+  if (error) throw new Error(error.message || 'Falha ao salvar configurações.');
+  return true;
 }

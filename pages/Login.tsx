@@ -2,6 +2,36 @@ import React, { useState } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 
+interface LocationState {
+  from?: {
+    pathname?: string;
+  };
+}
+
+const ROLE_ALLOWED_ROUTES: Record<string, string[]> = {
+  caixa: ['/pos', '/products'],
+  produção: ['/production', '/products', '/ingredients', '/recipes', '/inventory'],
+  producao: ['/production', '/products', '/ingredients', '/recipes', '/inventory'],
+  gerente: ['/dashboard', '/pos', '/production', '/products', '/ingredients', '/recipes', '/inventory', '/reports', '/cost-analysis', '/employees', '/audit-logs', '/settings'],
+};
+
+function getDefaultRouteForRole(role: string): string {
+  const r = (role || '').toLowerCase();
+  if (r === 'caixa') return '/pos';
+  if (r === 'produção' || r === 'producao') return '/production';
+  return '/dashboard';
+}
+
+function isSafeAllowedFrom(from: string | undefined, role: string): from is string {
+  if (!from || !from.startsWith('/') || from.startsWith('//') || from === '/login' || from === '/') {
+    return false;
+  }
+  const r = (role || '').toLowerCase();
+  if (r === 'administrador' || r === 'admin') return true;
+  const allowed = ROLE_ALLOWED_ROUTES[r] || [];
+  return allowed.includes(from);
+}
+
 const Login: React.FC = () => {
   const { loginWithPin, loginWithEmail, user } = useAuth();
   const navigate = useNavigate();
@@ -14,16 +44,17 @@ const Login: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
+  const showDemoPins =
+    import.meta.env.DEV && import.meta.env.VITE_ENABLE_DEMO_PINS === 'true';
+
   // Redireciona se já estiver logado
   React.useEffect(() => {
     if (user) {
-      const from = (location.state as any)?.from?.pathname;
-      if (from) {
+      const from = (location.state as LocationState | null)?.from?.pathname;
+      if (isSafeAllowedFrom(from, user.role)) {
         navigate(from, { replace: true });
       } else {
-        if (user.role === 'Caixa') navigate('/pos', { replace: true });
-        else if (user.role === 'Produção') navigate('/production', { replace: true });
-        else navigate('/dashboard', { replace: true });
+        navigate(getDefaultRouteForRole(user.role), { replace: true });
       }
     }
   }, [user, navigate, location]);
@@ -60,8 +91,8 @@ const Login: React.FC = () => {
         setError(res.message || 'PIN inválido.');
         setPin('');
       }
-    } catch (err: any) {
-      setError(err.message || 'Falha na autenticação.');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Falha na autenticação.');
       setPin('');
     } finally {
       setLoading(false);
@@ -82,8 +113,8 @@ const Login: React.FC = () => {
       if (!res.success) {
         setError(res.message || 'Email ou senha inválidos.');
       }
-    } catch (err: any) {
-      setError(err.message || 'Erro ao realizar login.');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao realizar login.');
     } finally {
       setLoading(false);
     }
@@ -178,8 +209,9 @@ const Login: React.FC = () => {
                 <button
                   key={num}
                   type="button"
+                  disabled={loading}
                   onClick={() => handleKeyPress(String(num))}
-                  className="h-12 rounded-xl bg-gray-100 dark:bg-white/5 hover:bg-gray-200 dark:hover:bg-white/10 text-gray-900 dark:text-white font-bold text-lg transition-all active:scale-95 flex items-center justify-center"
+                  className="h-12 rounded-xl bg-gray-100 dark:bg-white/5 hover:bg-gray-200 dark:hover:bg-white/10 text-gray-900 dark:text-white font-bold text-lg transition-all active:scale-95 flex items-center justify-center disabled:opacity-50"
                 >
                   {num}
                 </button>
@@ -187,24 +219,28 @@ const Login: React.FC = () => {
 
               <button
                 type="button"
+                disabled={loading}
                 onClick={handleClear}
-                className="h-12 rounded-xl bg-gray-100/60 dark:bg-white/5 hover:bg-red-50 dark:hover:bg-red-500/10 text-red-600 dark:text-red-400 font-semibold text-xs transition-colors flex items-center justify-center"
+                className="h-12 rounded-xl bg-gray-100/60 dark:bg-white/5 hover:bg-red-50 dark:hover:bg-red-500/10 text-red-600 dark:text-red-400 font-semibold text-xs transition-colors flex items-center justify-center disabled:opacity-50"
               >
                 LIMPAR
               </button>
 
               <button
                 type="button"
+                disabled={loading}
                 onClick={() => handleKeyPress('0')}
-                className="h-12 rounded-xl bg-gray-100 dark:bg-white/5 hover:bg-gray-200 dark:hover:bg-white/10 text-gray-900 dark:text-white font-bold text-lg transition-all active:scale-95 flex items-center justify-center"
+                className="h-12 rounded-xl bg-gray-100 dark:bg-white/5 hover:bg-gray-200 dark:hover:bg-white/10 text-gray-900 dark:text-white font-bold text-lg transition-all active:scale-95 flex items-center justify-center disabled:opacity-50"
               >
                 0
               </button>
 
               <button
                 type="button"
+                disabled={loading}
+                aria-label="Apagar último dígito"
                 onClick={handleBackspace}
-                className="h-12 rounded-xl bg-gray-100/60 dark:bg-white/5 hover:bg-gray-200 dark:hover:bg-white/10 text-gray-700 dark:text-gray-300 font-medium transition-colors flex items-center justify-center"
+                className="h-12 rounded-xl bg-gray-100/60 dark:bg-white/5 hover:bg-gray-200 dark:hover:bg-white/10 text-gray-700 dark:text-gray-300 font-medium transition-colors flex items-center justify-center disabled:opacity-50"
               >
                 <span className="material-symbols-outlined text-lg">backspace</span>
               </button>
@@ -286,49 +322,51 @@ const Login: React.FC = () => {
           </form>
         )}
 
-        {/* Quick Access Badges (Atalhos de Acesso Rápido) */}
-        <div className="mt-6 pt-5 border-t border-gray-100 dark:border-white/5">
-          <p className="text-[11px] font-semibold text-gray-400 dark:text-gray-500 uppercase tracking-wider text-center mb-2.5">
-            Acesso Rápido por Perfil (Clique para preencher)
-          </p>
-          <div className="grid grid-cols-3 gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                setMode('pin');
-                setPresetPin('1234');
-              }}
-              className="p-2 rounded-xl bg-blue-50 dark:bg-blue-900/20 hover:bg-blue-100 dark:hover:bg-blue-900/40 text-blue-700 dark:text-blue-300 border border-blue-200/50 dark:border-blue-800/30 text-center transition-colors"
-            >
-              <span className="block text-[11px] font-bold">Caixa</span>
-              <span className="block text-[10px] opacity-75 font-mono">PIN: 1234</span>
-            </button>
+        {/* Quick Access Badges apenas em modo DEV com opt-in explícito */}
+        {showDemoPins && (
+          <div className="mt-6 pt-5 border-t border-gray-100 dark:border-white/5">
+            <p className="text-[11px] font-semibold text-gray-400 dark:text-gray-500 uppercase tracking-wider text-center mb-2.5">
+              Acesso Rápido Dev (Clique para preencher)
+            </p>
+            <div className="grid grid-cols-3 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('pin');
+                  setPresetPin('1234');
+                }}
+                className="p-2 rounded-xl bg-blue-50 dark:bg-blue-900/20 hover:bg-blue-100 dark:hover:bg-blue-900/40 text-blue-700 dark:text-blue-300 border border-blue-200/50 dark:border-blue-800/30 text-center transition-colors"
+              >
+                <span className="block text-[11px] font-bold">Caixa</span>
+                <span className="block text-[10px] opacity-75 font-mono">PIN: 1234</span>
+              </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                setMode('pin');
-                setPresetPin('5678');
-              }}
-              className="p-2 rounded-xl bg-amber-50 dark:bg-amber-900/20 hover:bg-amber-100 dark:hover:bg-amber-900/40 text-amber-700 dark:text-amber-300 border border-amber-200/50 dark:border-amber-800/30 text-center transition-colors"
-            >
-              <span className="block text-[11px] font-bold">Fábrica</span>
-              <span className="block text-[10px] opacity-75 font-mono">PIN: 5678</span>
-            </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('pin');
+                  setPresetPin('5678');
+                }}
+                className="p-2 rounded-xl bg-amber-50 dark:bg-amber-900/20 hover:bg-amber-100 dark:hover:bg-amber-900/40 text-amber-700 dark:text-amber-300 border border-amber-200/50 dark:border-amber-800/30 text-center transition-colors"
+              >
+                <span className="block text-[11px] font-bold">Fábrica</span>
+                <span className="block text-[10px] opacity-75 font-mono">PIN: 5678</span>
+              </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                setMode('pin');
-                setPresetPin('9999');
-              }}
-              className="p-2 rounded-xl bg-emerald-50 dark:bg-emerald-900/20 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200/50 dark:border-emerald-800/30 text-center transition-colors"
-            >
-              <span className="block text-[11px] font-bold">Admin</span>
-              <span className="block text-[10px] opacity-75 font-mono">PIN: 9999</span>
-            </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('pin');
+                  setPresetPin('9999');
+                }}
+                className="p-2 rounded-xl bg-emerald-50 dark:bg-emerald-900/20 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200/50 dark:border-emerald-800/30 text-center transition-colors"
+              >
+                <span className="block text-[11px] font-bold">Admin</span>
+                <span className="block text-[10px] opacity-75 font-mono">PIN: 9999</span>
+              </button>
+            </div>
           </div>
-        </div>
+        )}
       </div>
     </div>
   );

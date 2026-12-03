@@ -1,16 +1,12 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import {
-  BaseType,
-  FormulationIngredientItem,
-  FormulationTargets,
-  IngredientTechnicalProfile
-} from '../types';
+import { BaseType, FormulationIngredientItem, FormulationTargets } from '../types';
 import { ingredientTechnicalService } from '../services/ingredientTechnicalService';
 import {
   calculateFormulation,
   calculateClosingIngredient,
+  calculateItemCost,
   diagnoseRecipe,
-  formatPtBrStock
+  extractTechnicalProfile,
 } from '../services/formulationEngine';
 
 interface ManufacturingFormulaModalProps {
@@ -26,7 +22,7 @@ export const ManufacturingFormulaModal: React.FC<ManufacturingFormulaModalProps>
   onClose,
   onSaved,
   products = [],
-  onSaveFormula
+  onSaveFormula,
 }) => {
   const [name, setName] = useState('');
   const [baseType, setBaseType] = useState<BaseType>('MILK');
@@ -35,7 +31,6 @@ export const ManufacturingFormulaModal: React.FC<ManufacturingFormulaModalProps>
   const [prepTimeMinutes, setPrepTimeMinutes] = useState<number>(45);
   const [notes, setNotes] = useState<string>('');
 
-  // Target metrics (Metas técnicas padrão de referência gelato / sorbet)
   const [targetFat, setTargetFat] = useState<number>(8.0);
   const [targetMsnf, setTargetMsnf] = useState<number>(10.5);
   const [targetSugar, setTargetSugar] = useState<number>(18.0);
@@ -43,49 +38,52 @@ export const ManufacturingFormulaModal: React.FC<ManufacturingFormulaModalProps>
   const [targetPod, setTargetPod] = useState<number>(16.4);
   const [targetPac, setTargetPac] = useState<number>(27.5);
 
-  // Ingredients from db with profiles
   const [availableIngredients, setAvailableIngredients] = useState<any[]>([]);
   const [loadingIngredients, setLoadingIngredients] = useState(false);
 
-  // Items in formula
   const [items, setItems] = useState<FormulationIngredientItem[]>([]);
   const [closingIngredientId, setClosingIngredientId] = useState<string>('');
 
-  // Submission state
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Load ingredients with profiles
   useEffect(() => {
-    if (isOpen) {
-      loadIngredients();
-    }
+    if (!isOpen) return;
+
+    setName('');
+    setBaseType('MILK');
+    setSelectedProductId('');
+    setTargetWeightG(10000);
+    setPrepTimeMinutes(45);
+    setNotes('');
+    setTargetFat(8.0);
+    setTargetMsnf(10.5);
+    setTargetSugar(18.0);
+    setTargetTotalSolids(36.5);
+    setTargetPod(16.4);
+    setTargetPac(27.5);
+    setItems([]);
+    setClosingIngredientId('');
+    setError(null);
+
+    const loadIngredients = async () => {
+      setLoadingIngredients(true);
+      try {
+        const data = await ingredientTechnicalService.getIngredientsWithProfiles();
+        setAvailableIngredients(data);
+        const leite = data.find((i: any) => i.name.toLowerCase().includes('leite integral'));
+        if (leite) setClosingIngredientId(leite.id);
+      } catch (err: any) {
+        console.error('Erro ao carregar ingredientes:', err);
+        setError(err.message || 'Falha ao carregar ingredientes e fichas técnicas.');
+      } finally {
+        setLoadingIngredients(false);
+      }
+    };
+
+    void loadIngredients();
   }, [isOpen]);
 
-  const loadIngredients = async () => {
-    setLoadingIngredients(true);
-    try {
-      const data = await ingredientTechnicalService.getIngredientsWithProfiles();
-      setAvailableIngredients(data);
-
-      // Pre-seleção inteligente do ingrediente de fechamento padrão baseado no tipo de base
-      if (items.length === 0) {
-        if (baseType === 'MILK') {
-          const leite = data.find((i) => i.name.toLowerCase().includes('leite integral'));
-          if (leite) setClosingIngredientId(leite.id);
-        } else {
-          const agua = data.find((i) => i.name.toLowerCase().includes('água'));
-          if (agua) setClosingIngredientId(agua.id);
-        }
-      }
-    } catch (err: any) {
-      console.error('Erro ao carregar ingredientes:', err);
-    } finally {
-      setLoadingIngredients(false);
-    }
-  };
-
-  // Ajusta metas padrão conforme muda o tipo de base
   const handleBaseTypeChange = (type: BaseType) => {
     setBaseType(type);
     if (type === 'WATER') {
@@ -109,14 +107,13 @@ export const ManufacturingFormulaModal: React.FC<ManufacturingFormulaModalProps>
     }
   };
 
-  // Adiciona ingrediente à receita
   const handleAddIngredient = (ingredientId: string) => {
     if (!ingredientId) return;
     const ing = availableIngredients.find((i) => i.id === ingredientId);
     if (!ing) return;
 
     if (items.some((it) => it.ingredientId === ingredientId)) {
-      return; // Já adicionado
+      return;
     }
 
     const defaultQty = ing.unit === 'L' || ing.unit === 'kg' ? 1.0 : ing.unit === 'g' ? 100 : 1;
@@ -125,55 +122,54 @@ export const ManufacturingFormulaModal: React.FC<ManufacturingFormulaModalProps>
       ingredientName: ing.name,
       quantity: defaultQty,
       unit: ing.unit,
+      baseUnit: ing.unit,
       costPerUnit: Number(ing.cost_per_unit || 0),
       profile: ing.profile,
-      isClosingIngredient: ing.id === closingIngredientId
+      isClosingIngredient: ing.id === closingIngredientId,
     };
 
-    setItems([...items, newItem]);
+    setItems((prev) => [...prev, newItem]);
   };
 
-  // Remove ingrediente
   const handleRemoveIngredient = (ingredientId: string) => {
-    setItems(items.filter((it) => it.ingredientId !== ingredientId));
+    setItems((prev) => prev.filter((it) => it.ingredientId !== ingredientId));
     if (closingIngredientId === ingredientId) {
       setClosingIngredientId('');
     }
   };
 
-  // Atualiza quantidade
   const handleQuantityChange = (ingredientId: string, qty: number) => {
-    setItems(
-      items.map((it) => (it.ingredientId === ingredientId ? { ...it, quantity: Math.max(0, qty) } : it))
+    const safeQty = Number.isFinite(qty) && qty >= 0 ? qty : 0;
+    setItems((prev) =>
+      prev.map((it) => (it.ingredientId === ingredientId ? { ...it, quantity: safeQty } : it))
     );
   };
 
-  // Auto-cálculo do ingrediente de fechamento se estiver configurado
   const itemsWithClosing = useMemo(() => {
     if (!closingIngredientId) return items;
     const res = calculateClosingIngredient(items, targetWeightG, closingIngredientId);
     return res.updatedItems;
   }, [items, closingIngredientId, targetWeightG]);
 
-  // Cálculo do balanço técnico com o Formulation Engine
-  const metrics = useMemo(() => {
-    return calculateFormulation(itemsWithClosing, targetWeightG);
-  }, [itemsWithClosing, targetWeightG]);
+  const metrics = useMemo(
+    () => calculateFormulation(itemsWithClosing, targetWeightG),
+    [itemsWithClosing, targetWeightG]
+  );
 
-  // Metas e diagnósticos de tolerância
-  const targets: FormulationTargets = useMemo(() => ({
-    targetWeightG,
-    fatPct: { target: targetFat, tolerance: 1.0 },
-    msnfPct: { target: targetMsnf, tolerance: 1.0 },
-    sugarPct: { target: targetSugar, tolerance: 1.5 },
-    totalSolidsPct: { target: targetTotalSolids, tolerance: 2.0 },
-    pod: { target: targetPod, tolerance: 1.5 },
-    pac: { target: targetPac, tolerance: 2.0 },
-  }), [targetWeightG, targetFat, targetMsnf, targetSugar, targetTotalSolids, targetPod, targetPac]);
+  const targets: FormulationTargets = useMemo(
+    () => ({
+      targetWeightG,
+      fatPct: { target: targetFat, tolerance: 1.0 },
+      msnfPct: { target: targetMsnf, tolerance: 1.0 },
+      sugarPct: { target: targetSugar, tolerance: 1.5 },
+      totalSolidsPct: { target: targetTotalSolids, tolerance: 2.0 },
+      pod: { target: targetPod, tolerance: 1.5 },
+      pac: { target: targetPac, tolerance: 2.0 },
+    }),
+    [targetWeightG, targetFat, targetMsnf, targetSugar, targetTotalSolids, targetPod, targetPac]
+  );
 
-  const diagnostics = useMemo(() => {
-    return diagnoseRecipe(metrics, targets);
-  }, [metrics, targets]);
+  const diagnostics = useMemo(() => diagnoseRecipe(metrics, targets), [metrics, targets]);
 
   const closingError = useMemo(() => {
     if (!closingIngredientId) return null;
@@ -197,6 +193,12 @@ export const ManufacturingFormulaModal: React.FC<ManufacturingFormulaModalProps>
       setError(closingError);
       return;
     }
+    if (metrics.hasDataError) {
+      setError(
+        `Corrija os dados técnicos pendentes antes de salvar: ${metrics.dataErrors?.join('; ')}`
+      );
+      return;
+    }
 
     setSaving(true);
     setError(null);
@@ -204,7 +206,7 @@ export const ManufacturingFormulaModal: React.FC<ManufacturingFormulaModalProps>
       const payload = {
         name: name.trim(),
         productId: selectedProductId || null,
-        yieldKg: Number((targetWeightG / 1000).toFixed(2)),
+        yieldKg: Number((targetWeightG / 1000).toFixed(3)),
         baseType,
         prepTime: prepTimeMinutes,
         totalCost: metrics.costTotal,
@@ -217,26 +219,33 @@ export const ManufacturingFormulaModal: React.FC<ManufacturingFormulaModalProps>
         targetPod,
         targetPac,
         calculatedMetrics: metrics,
-        notes: notes || null,
-        items: itemsWithClosing.map((it) => ({
-          ingredientId: it.ingredientId,
-          quantity: it.quantity,
-          unit: it.unit,
-          cost: Number(
-            (
-              (it.unit === 'g' || it.unit === 'ml'
-                ? (it.quantity / 1000) * it.costPerUnit
-                : it.quantity * it.costPerUnit)
-            ).toFixed(2)
-          ),
-          isClosingIngredient: it.ingredientId === closingIngredientId
-        }))
+        notes: notes.trim() || null,
+        items: itemsWithClosing.map((it) => {
+          const prof = extractTechnicalProfile(it.profile);
+          return {
+            ingredientId: it.ingredientId,
+            quantity: it.quantity,
+            unit: it.unit,
+            cost: Number(
+              calculateItemCost(
+                it.quantity,
+                it.unit,
+                it.baseUnit,
+                it.costPerUnit,
+                prof?.density_g_ml
+              ).toFixed(2)
+            ),
+            isClosingIngredient: it.ingredientId === closingIngredientId,
+          };
+        }),
       };
 
       const success = await onSaveFormula(payload);
       if (success) {
         onSaved();
         onClose();
+      } else {
+        setError('Não foi possível salvar a fórmula técnica. Verifique os campos e tente novamente.');
       }
     } catch (err: any) {
       setError(err.message || 'Erro ao salvar fórmula técnica.');
@@ -246,7 +255,11 @@ export const ManufacturingFormulaModal: React.FC<ManufacturingFormulaModalProps>
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fade-in overflow-y-auto">
+    <div
+      role="dialog"
+      aria-modal="true"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fade-in overflow-y-auto"
+    >
       <div className="relative w-full max-w-5xl rounded-3xl bg-white dark:bg-surface-dark border border-gray-200 dark:border-white/10 p-6 sm:p-8 shadow-2xl my-8 max-h-[92vh] overflow-y-auto">
         {/* Header */}
         <div className="flex items-center justify-between pb-4 border-b border-gray-100 dark:border-white/5">
@@ -264,15 +277,17 @@ export const ManufacturingFormulaModal: React.FC<ManufacturingFormulaModalProps>
             </div>
           </div>
           <button
+            type="button"
             onClick={onClose}
-            className="size-8 rounded-full flex items-center justify-center text-gray-400 hover:text-gray-600 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-white/5 transition-colors"
+            disabled={saving}
+            className="size-8 rounded-full flex items-center justify-center text-gray-400 hover:text-gray-600 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-white/5 transition-colors disabled:opacity-40"
           >
             <span className="material-symbols-outlined text-lg">close</span>
           </button>
         </div>
 
         {error && (
-          <div className="mt-4 p-3 rounded-xl bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800/30 flex items-center gap-2 text-red-600 dark:text-red-400 text-xs">
+          <div className="mt-4 p-3 rounded-xl bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800/30 flex items-center gap-2 text-red-600 dark:text-red-400 text-xs font-bold">
             <span className="material-symbols-outlined text-base">error</span>
             <span>{error}</span>
           </div>
@@ -317,22 +332,64 @@ export const ManufacturingFormulaModal: React.FC<ManufacturingFormulaModalProps>
               <input
                 type="number"
                 value={targetWeightG}
-                onChange={(e) => setTargetWeightG(Number(e.target.value))}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  setTargetWeightG(Number.isFinite(val) ? Math.max(500, val) : 10000);
+                }}
                 min={500}
                 step={100}
                 className="w-full h-11 px-3 rounded-xl bg-gray-50 dark:bg-black/20 border border-gray-200 dark:border-white/10 text-sm text-gray-900 dark:text-white focus:ring-2 focus:ring-primary outline-none font-mono"
               />
-              <span className="text-[10px] text-gray-500">{(targetWeightG / 1000).toFixed(1)} kg de rendimento padrão</span>
+              <span className="text-[10px] text-gray-500">
+                {(targetWeightG / 1000).toFixed(1)} kg de rendimento padrão
+              </span>
             </div>
           </div>
 
-          {/* Seção 2: Metas Técnicas Opcionais */}
+          {/* Vínculo opcional a produto/sabor */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-semibold text-gray-700 dark:text-gray-300 mb-1">
+                Produto de Venda Vinculado (Opcional — necessário para gerar cubas)
+              </label>
+              <select
+                value={selectedProductId}
+                onChange={(e) => setSelectedProductId(e.target.value)}
+                className="w-full h-11 px-3 rounded-xl bg-gray-50 dark:bg-black/20 border border-gray-200 dark:border-white/10 text-sm text-gray-900 dark:text-white focus:ring-2 focus:ring-primary outline-none"
+              >
+                <option value="">Sem produto vinculado (calda base)</option>
+                {products.map((p: any) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-gray-700 dark:text-gray-300 mb-1">
+                Observações / Processo
+              </label>
+              <input
+                type="text"
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                placeholder="Ex: Pasteurizar a 85°C e maturar 6h"
+                className="w-full h-11 px-3 rounded-xl bg-gray-50 dark:bg-black/20 border border-gray-200 dark:border-white/10 text-sm text-gray-900 dark:text-white focus:ring-2 focus:ring-primary outline-none"
+              />
+            </div>
+          </div>
+
+          {/* Seção 2: Metas Técnicas */}
           <div className="p-4 rounded-2xl bg-gray-50/70 dark:bg-black/20 border border-gray-200 dark:border-white/5 space-y-3">
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold text-gray-800 dark:text-gray-200 uppercase tracking-wider flex items-center gap-1.5">
-                <span className="material-symbols-outlined text-sm text-primary">tune</span> Metas de Balanceamento Técnico
+                <span className="material-symbols-outlined text-sm text-primary">tune</span> Metas de
+                Balanceamento Técnico
               </span>
-              <span className="text-[11px] text-gray-500">Indicadores de referência de formulação</span>
+              <span className="text-[11px] text-gray-500">
+                Indicadores de referência de formulação
+              </span>
             </div>
 
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-3">
@@ -342,7 +399,7 @@ export const ManufacturingFormulaModal: React.FC<ManufacturingFormulaModalProps>
                   type="number"
                   step="0.1"
                   value={targetFat}
-                  onChange={(e) => setTargetFat(Number(e.target.value))}
+                  onChange={(e) => setTargetFat(Number(e.target.value) || 0)}
                   className="w-full h-9 px-2.5 rounded-lg bg-white dark:bg-surface-dark border border-gray-200 dark:border-white/10 text-xs font-mono"
                 />
               </div>
@@ -352,7 +409,7 @@ export const ManufacturingFormulaModal: React.FC<ManufacturingFormulaModalProps>
                   type="number"
                   step="0.1"
                   value={targetMsnf}
-                  onChange={(e) => setTargetMsnf(Number(e.target.value))}
+                  onChange={(e) => setTargetMsnf(Number(e.target.value) || 0)}
                   className="w-full h-9 px-2.5 rounded-lg bg-white dark:bg-surface-dark border border-gray-200 dark:border-white/10 text-xs font-mono"
                 />
               </div>
@@ -362,7 +419,7 @@ export const ManufacturingFormulaModal: React.FC<ManufacturingFormulaModalProps>
                   type="number"
                   step="0.1"
                   value={targetSugar}
-                  onChange={(e) => setTargetSugar(Number(e.target.value))}
+                  onChange={(e) => setTargetSugar(Number(e.target.value) || 0)}
                   className="w-full h-9 px-2.5 rounded-lg bg-white dark:bg-surface-dark border border-gray-200 dark:border-white/10 text-xs font-mono"
                 />
               </div>
@@ -372,7 +429,7 @@ export const ManufacturingFormulaModal: React.FC<ManufacturingFormulaModalProps>
                   type="number"
                   step="0.1"
                   value={targetTotalSolids}
-                  onChange={(e) => setTargetTotalSolids(Number(e.target.value))}
+                  onChange={(e) => setTargetTotalSolids(Number(e.target.value) || 0)}
                   className="w-full h-9 px-2.5 rounded-lg bg-white dark:bg-surface-dark border border-gray-200 dark:border-white/10 text-xs font-mono"
                 />
               </div>
@@ -382,7 +439,7 @@ export const ManufacturingFormulaModal: React.FC<ManufacturingFormulaModalProps>
                   type="number"
                   step="0.1"
                   value={targetPod}
-                  onChange={(e) => setTargetPod(Number(e.target.value))}
+                  onChange={(e) => setTargetPod(Number(e.target.value) || 0)}
                   className="w-full h-9 px-2.5 rounded-lg bg-white dark:bg-surface-dark border border-gray-200 dark:border-white/10 text-xs font-mono"
                 />
               </div>
@@ -392,7 +449,7 @@ export const ManufacturingFormulaModal: React.FC<ManufacturingFormulaModalProps>
                   type="number"
                   step="0.1"
                   value={targetPac}
-                  onChange={(e) => setTargetPac(Number(e.target.value))}
+                  onChange={(e) => setTargetPac(Number(e.target.value) || 0)}
                   className="w-full h-9 px-2.5 rounded-lg bg-white dark:bg-surface-dark border border-gray-200 dark:border-white/10 text-xs font-mono"
                 />
               </div>
@@ -414,9 +471,12 @@ export const ManufacturingFormulaModal: React.FC<ManufacturingFormulaModalProps>
                     e.target.value = '';
                   }}
                   defaultValue=""
+                  disabled={loadingIngredients}
                   className="h-9 px-3 rounded-xl bg-gray-100 dark:bg-white/5 border border-gray-200 dark:border-white/10 text-xs text-gray-800 dark:text-gray-200 font-medium outline-none"
                 >
-                  <option value="" disabled>+ Adicionar Ingrediente...</option>
+                  <option value="" disabled>
+                    {loadingIngredients ? 'Carregando insumos...' : '+ Adicionar Ingrediente...'}
+                  </option>
                   {availableIngredients
                     .filter((ing) => ing.profile?.is_mix_ingredient !== false)
                     .map((ing) => (
@@ -478,11 +538,14 @@ export const ManufacturingFormulaModal: React.FC<ManufacturingFormulaModalProps>
                   ) : (
                     itemsWithClosing.map((it) => {
                       const isClosing = it.ingredientId === closingIngredientId;
-                      const prof = it.profile;
-                      const costVal =
-                        it.unit === 'g' || it.unit === 'ml'
-                          ? (it.quantity / 1000) * it.costPerUnit
-                          : it.quantity * it.costPerUnit;
+                      const prof = extractTechnicalProfile(it.profile);
+                      const costVal = calculateItemCost(
+                        it.quantity,
+                        it.unit,
+                        it.baseUnit,
+                        it.costPerUnit,
+                        prof?.density_g_ml
+                      );
 
                       return (
                         <tr
@@ -508,8 +571,11 @@ export const ManufacturingFormulaModal: React.FC<ManufacturingFormulaModalProps>
                               <input
                                 type="number"
                                 step="any"
+                                min="0"
                                 value={it.quantity}
-                                onChange={(e) => handleQuantityChange(it.ingredientId, Number(e.target.value))}
+                                onChange={(e) =>
+                                  handleQuantityChange(it.ingredientId, Number(e.target.value))
+                                }
                                 className="w-20 text-right px-2 py-1 rounded bg-gray-50 dark:bg-black/20 border border-gray-200 dark:border-white/10 text-xs font-mono"
                               />
                             )}
@@ -555,21 +621,28 @@ export const ManufacturingFormulaModal: React.FC<ManufacturingFormulaModalProps>
           <div className="p-4 rounded-2xl bg-gray-50 dark:bg-black/30 border border-gray-200 dark:border-white/10 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-bold uppercase tracking-wider text-gray-900 dark:text-white flex items-center gap-1.5">
-                <span className="material-symbols-outlined text-sm text-emerald-500">analytics</span>
+                <span className="material-symbols-outlined text-sm text-emerald-500">
+                  analytics
+                </span>
                 Diagnóstico & Balanço da Calda ({metrics.totalMassG}g / {targetWeightG}g)
               </span>
 
               <div className="flex items-center gap-3 text-xs">
                 <span className="text-gray-500">
-                  Custo Total: <strong className="text-gray-900 dark:text-white font-mono">R$ {metrics.costTotal.toFixed(2).replace('.', ',')}</strong>
+                  Custo Total:{' '}
+                  <strong className="text-gray-900 dark:text-white font-mono">
+                    R$ {metrics.costTotal.toFixed(2).replace('.', ',')}
+                  </strong>
                 </span>
                 <span className="text-gray-500">
-                  Custo/kg: <strong className="text-primary font-mono">R$ {metrics.costPerKg.toFixed(2).replace('.', ',')}/kg</strong>
+                  Custo/kg:{' '}
+                  <strong className="text-primary font-mono">
+                    R$ {metrics.costPerKg.toFixed(2).replace('.', ',')}/kg
+                  </strong>
                 </span>
               </div>
             </div>
 
-            {/* Diagnósticos de desvio das metas */}
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2.5">
               {diagnostics.map((d) => (
                 <div
@@ -602,7 +675,8 @@ export const ManufacturingFormulaModal: React.FC<ManufacturingFormulaModalProps>
             {metrics.missingFactors.length > 0 && (
               <div className="p-3 rounded-xl bg-amber-50/80 dark:bg-amber-900/30 border border-amber-200 dark:border-amber-800/40 text-amber-800 dark:text-amber-200 text-xs space-y-1">
                 <span className="font-bold flex items-center gap-1">
-                  <span className="material-symbols-outlined text-sm">info</span> Propriedades Pendentes de Homologação:
+                  <span className="material-symbols-outlined text-sm">info</span> Propriedades
+                  Pendentes de Homologação:
                 </span>
                 <ul className="list-disc pl-5 text-[11px] space-y-0.5">
                   {metrics.missingFactors.map((m, idx) => (
@@ -627,7 +701,12 @@ export const ManufacturingFormulaModal: React.FC<ManufacturingFormulaModalProps>
             </button>
             <button
               type="submit"
-              disabled={saving || Boolean(closingError) || itemsWithClosing.length === 0}
+              disabled={
+                saving ||
+                Boolean(closingError) ||
+                Boolean(metrics.hasDataError) ||
+                itemsWithClosing.length === 0
+              }
               className="px-6 py-2.5 rounded-xl bg-primary text-gray-900 dark:text-black text-xs font-bold hover:opacity-90 transition-opacity flex items-center gap-2 shadow-md disabled:opacity-50"
             >
               {saving ? 'Gravando Fórmula...' : 'Salvar Fórmula de Fabricação'}

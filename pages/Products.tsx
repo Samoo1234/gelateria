@@ -2,7 +2,10 @@ import React, { useState, useEffect, useMemo } from 'react';
 import Layout from '../components/Layout';
 import { useProducts } from '../hooks/useProducts';
 import { useRecipes } from '../hooks/useRecipes';
+import { useAuth } from '../contexts/AuthContext';
 import { orderService, CategoryRow } from '../services/orderService';
+import { auditService } from '../services/auditService';
+import { parseBRLCurrency, formatBRL } from '../lib/posPricing';
 import { NavLink } from 'react-router-dom';
 import { 
   Search, 
@@ -17,13 +20,24 @@ import {
   IceCream,
   Sparkles,
   Package,
-  Layers
+  Lock
 } from 'lucide-react';
 
 type TabKey = 'sabores' | 'coberturas' | 'outros';
 
+function isValidHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 const Products: React.FC = () => {
-  const { products, loading, error, addProduct, editProduct, removeProduct } = useProducts();
+  const { user, hasRole } = useAuth();
+  const canManageProducts = hasRole(['Administrador', 'Gerente']);
+  const { products, loading, error, mutationError, clearMutationError, addProduct, editProduct, removeProduct } = useProducts();
   const { recipes } = useRecipes();
   
   const [activeTab, setActiveTab] = useState<TabKey>('sabores');
@@ -42,6 +56,8 @@ const Products: React.FC = () => {
     description: '',
     image_url: ''
   });
+  const [modalError, setModalError] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [notification, setNotification] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
 
@@ -89,6 +105,9 @@ const Products: React.FC = () => {
 
   // Abertura do modal para adicionar novo item
   const handleOpenAdd = () => {
+    if (!canManageProducts) return;
+    clearMutationError();
+    setModalError(null);
     setEditingProduct(null);
     
     // Configura defaults dependendo da aba ativa
@@ -127,10 +146,13 @@ const Products: React.FC = () => {
 
   // Abertura do modal para edição
   const handleOpenEdit = (product: any) => {
+    if (!canManageProducts) return;
+    clearMutationError();
+    setModalError(null);
     setEditingProduct(product);
     setFormData({
       name: product.name,
-      price: Number(product.price || 0).toString(),
+      price: formatBRL(Number(product.price || 0)),
       category_id: product.category_id || categories[0]?.id || '',
       is_flavor: Boolean(product.is_flavor),
       sale_type: product.sale_type || 'UNIT',
@@ -143,68 +165,112 @@ const Products: React.FC = () => {
   // Salvar produto (novo ou edição)
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!formData.name.trim()) return;
+    if (!canManageProducts) {
+      setModalError('Seu perfil não possui permissão para alterar produtos.');
+      return;
+    }
 
-    const priceNum = parseFloat(formData.price.replace(',', '.')) || 0;
+    const cleanName = formData.name.trim();
+    if (cleanName.length < 2) {
+      setModalError('Informe um nome válido para o produto (mínimo 2 caracteres).');
+      return;
+    }
+
+    const parsedPrice = parseBRLCurrency(formData.price);
+    if (parsedPrice === null || parsedPrice < 0) {
+      setModalError('Preço inválido. Informe um valor numérico não negativo (ex: 6,50).');
+      return;
+    }
+
+    const cleanImageUrl = formData.image_url.trim();
+    if (cleanImageUrl && !isValidHttpUrl(cleanImageUrl)) {
+      setModalError('URL da imagem inválida. Utilize apenas links http:// ou https://.');
+      return;
+    }
 
     try {
       setIsSubmitting(true);
+      setModalError(null);
       setNotification(null);
 
+      const payload = {
+        name: cleanName,
+        price: parsedPrice,
+        category_id: formData.category_id || null,
+        is_flavor: formData.is_flavor,
+        sale_type: formData.sale_type,
+        description: formData.description.trim() || null,
+        image_url: cleanImageUrl || null,
+      };
+
       if (editingProduct) {
-        const success = await editProduct(editingProduct.id, {
-          name: formData.name.trim(),
-          price: priceNum,
-          category_id: formData.category_id || null,
-          is_flavor: formData.is_flavor,
-          sale_type: formData.sale_type,
-          description: formData.description.trim() || null,
-          image_url: formData.image_url.trim() || null
-        });
-        if (success) {
-          setNotification({ text: 'Produto atualizado com sucesso!', type: 'success' });
-        } else {
-          setNotification({ text: 'Erro ao atualizar produto.', type: 'error' });
+        const success = await editProduct(editingProduct.id, payload);
+        if (!success) {
+          setModalError(mutationError?.message || 'Erro ao atualizar produto no banco.');
+          return;
         }
+        await auditService.recordAuditLog(
+          'PRODUCT_UPSERT',
+          'products',
+          editingProduct.id,
+          { mode: 'update', name: cleanName, price: parsedPrice, sale_type: formData.sale_type },
+          user?.id ?? null
+        );
+        setNotification({ text: 'Produto atualizado com sucesso!', type: 'success' });
       } else {
         const success = await addProduct({
-          name: formData.name.trim(),
-          price: priceNum,
-          category_id: formData.category_id || null,
-          is_flavor: formData.is_flavor,
-          sale_type: formData.sale_type,
-          description: formData.description.trim() || null,
-          image_url: formData.image_url.trim() || null,
+          ...payload,
           is_active: true
         });
-        if (success) {
-          setNotification({ text: 'Produto cadastrado com sucesso!', type: 'success' });
-        } else {
-          setNotification({ text: 'Erro ao cadastrar produto.', type: 'error' });
+        if (!success) {
+          setModalError(mutationError?.message || 'Erro ao cadastrar produto no banco.');
+          return;
         }
+        await auditService.recordAuditLog(
+          'PRODUCT_UPSERT',
+          'products',
+          '',
+          { mode: 'create', name: cleanName, price: parsedPrice, sale_type: formData.sale_type },
+          user?.id ?? null
+        );
+        setNotification({ text: 'Produto cadastrado com sucesso!', type: 'success' });
       }
 
       setShowModal(false);
-    } catch (err: any) {
-      setNotification({ text: err.message || 'Falha ao salvar produto.', type: 'error' });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Falha ao salvar produto.';
+      setModalError(msg);
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  // Exclusão / Desativação
+  // Exclusão / Desativação com confirmação inline (sem confirm())
   const handleDelete = async (productId: string, productName: string) => {
-    if (confirm(`Deseja desativar o produto "${productName}"?`)) {
-      try {
-        const success = await removeProduct(productId);
-        if (success) {
-          setNotification({ text: `Produto "${productName}" removido com sucesso.`, type: 'success' });
-        } else {
-          setNotification({ text: 'Erro ao remover produto.', type: 'error' });
-        }
-      } catch (err: any) {
-        setNotification({ text: err.message || 'Erro ao remover.', type: 'error' });
+    if (!canManageProducts) return;
+    if (confirmDeleteId !== productId) {
+      setConfirmDeleteId(productId);
+      return;
+    }
+
+    try {
+      setConfirmDeleteId(null);
+      const success = await removeProduct(productId);
+      if (success) {
+        await auditService.recordAuditLog(
+          'PRODUCT_DELETE',
+          'products',
+          productId,
+          { name: productName },
+          user?.id ?? null
+        );
+        setNotification({ text: `Produto "${productName}" desativado com sucesso.`, type: 'success' });
+      } else {
+        setNotification({ text: 'Erro ao desativar produto.', type: 'error' });
       }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Erro ao remover produto.';
+      setNotification({ text: msg, type: 'error' });
     }
   };
 
@@ -253,9 +319,18 @@ const Products: React.FC = () => {
                 Gerenciamento de Produtos
               </h1>
               <p className="text-green-600 dark:text-green-400 text-sm font-medium">
-                Adicione, edite e gerencie sabores, coberturas, açaí, milk-shakes e bebidas do cardápio.
+                {canManageProducts
+                  ? 'Adicione, edite e gerencie sabores, coberturas, açaí, milk-shakes e bebidas do cardápio.'
+                  : 'Consulta do cardápio ativo, preços e fichas técnicas cadastradas.'}
               </p>
             </div>
+
+            {!canManageProducts && (
+              <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300 text-xs font-bold">
+                <Lock className="size-3.5" />
+                Modo Somente Leitura
+              </span>
+            )}
           </div>
 
           {/* Notificação */}
@@ -324,14 +399,15 @@ const Products: React.FC = () => {
               />
             </div>
 
-            {/* Botão Adicionar 100% Funcional */}
-            <button
-              onClick={handleOpenAdd}
-              className="flex items-center gap-2 h-11 px-5 rounded-xl bg-primary text-[#0d1b14] font-black text-sm hover:bg-opacity-90 transition-all shadow-md active:scale-95 cursor-pointer"
-            >
-              <Plus className="size-4" />
-              <span>{addButtonLabel}</span>
-            </button>
+            {canManageProducts && (
+              <button
+                onClick={handleOpenAdd}
+                className="flex items-center gap-2 h-11 px-5 rounded-xl bg-primary text-[#0d1b14] font-black text-sm hover:bg-opacity-90 transition-all shadow-md active:scale-95 cursor-pointer"
+              >
+                <Plus className="size-4" />
+                <span>{addButtonLabel}</span>
+              </button>
+            )}
           </div>
 
           {/* Data Table */}
@@ -346,14 +422,14 @@ const Products: React.FC = () => {
                     <th className="p-4">Receita / Custo</th>
                     <th className="p-4">Preço (R$)</th>
                     <th className="p-4">Margem</th>
-                    <th className="p-4 text-right">Ações</th>
+                    {canManageProducts && <th className="p-4 text-right">Ações</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-200 dark:divide-white/10 font-medium">
                   {filteredProducts.length === 0 ? (
                     <tr>
-                      <td colSpan={7} className="p-12 text-center text-gray-400">
-                        Nenhum item cadastrado nesta categoria. Toque em "{addButtonLabel}" acima para cadastrar o primeiro!
+                      <td colSpan={canManageProducts ? 7 : 6} className="p-12 text-center text-gray-400">
+                        Nenhum item encontrado nesta categoria.
                       </td>
                     </tr>
                   ) : (
@@ -424,24 +500,43 @@ const Products: React.FC = () => {
                               <span className="text-gray-400">-</span>
                             )}
                           </td>
-                          <td className="p-4 text-right">
-                            <div className="flex justify-end gap-1.5">
-                              <button 
-                                onClick={() => handleOpenEdit(product)}
-                                className="p-2 text-gray-500 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-white/10 rounded-xl transition-colors"
-                                title="Editar"
-                              >
-                                <Edit className="size-4" />
-                              </button>
-                              <button 
-                                onClick={() => handleDelete(product.id, product.name)}
-                                className="p-2 text-red-500 hover:bg-red-50 dark:hover:bg-red-500/10 rounded-xl transition-colors"
-                                title="Remover"
-                              >
-                                <Trash2 className="size-4" />
-                              </button>
-                            </div>
-                          </td>
+                          {canManageProducts && (
+                            <td className="p-4 text-right">
+                              <div className="flex justify-end items-center gap-1.5">
+                                <button 
+                                  onClick={() => handleOpenEdit(product)}
+                                  className="p-2 text-gray-500 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-white/10 rounded-xl transition-colors cursor-pointer"
+                                  title="Editar"
+                                >
+                                  <Edit className="size-4" />
+                                </button>
+                                {confirmDeleteId === product.id ? (
+                                  <div className="flex items-center gap-1">
+                                    <button
+                                      onClick={() => void handleDelete(product.id, product.name)}
+                                      className="px-2.5 py-1 rounded-lg bg-red-600 text-white text-xs font-bold hover:bg-red-700 cursor-pointer"
+                                    >
+                                      Confirmar
+                                    </button>
+                                    <button
+                                      onClick={() => setConfirmDeleteId(null)}
+                                      className="px-2 py-1 rounded-lg border border-gray-300 dark:border-gray-700 text-xs font-bold text-gray-600 dark:text-gray-300 cursor-pointer"
+                                    >
+                                      Não
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button 
+                                    onClick={() => void handleDelete(product.id, product.name)}
+                                    className="p-2 text-red-500 hover:bg-red-50 dark:hover:bg-red-500/10 rounded-xl transition-colors cursor-pointer"
+                                    title="Desativar"
+                                  >
+                                    <Trash2 className="size-4" />
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          )}
                         </tr>
                       );
                     })
@@ -469,6 +564,13 @@ const Products: React.FC = () => {
                 </div>
 
                 <form onSubmit={handleSubmit} className="p-6 space-y-4">
+                  {modalError && (
+                    <div className="flex items-center gap-2 p-3 rounded-xl bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-800 text-red-700 dark:text-red-300 text-xs font-bold">
+                      <AlertCircle className="size-4 shrink-0" />
+                      <span>{modalError}</span>
+                    </div>
+                  )}
+
                   <div>
                     <label className="block text-xs font-bold uppercase text-gray-500 mb-1.5">
                       Nome do Produto / Sabor

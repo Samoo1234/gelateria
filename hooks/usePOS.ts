@@ -1,24 +1,29 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
-import { 
-  orderService, 
-  ProductRow, 
-  CategoryRow, 
-  ContainerRow, 
-  SaleItemPayload, 
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import {
+  orderService,
+  ProductRow,
+  CategoryRow,
+  ContainerRow,
+  PricingRuleRow,
+  TerminalRow,
+  SaleItemPayload,
   PaymentPayload,
-  FinalizeSaleResult 
+  FinalizeSaleResult,
 } from '../services/orderService';
-import { 
-  cashRegisterService, 
-  CashRegisterSessionRow 
+import {
+  cashRegisterService,
+  CashRegisterSessionRow,
 } from '../services/cashRegisterService';
+import { useAuth } from '../contexts/AuthContext';
+import { calculateScoopPricing, calculateWeightPricing } from '../lib/posPricing';
 
 export interface CartItemUI {
-  id: string; // client temporary ID
+  id: string;
   productId: string;
   productName: string;
   saleType: 'UNIT' | 'WEIGHT' | 'SCOOP';
   unitPrice: number;
+  unitCompositePrice: number;
   quantity: number;
   containerId?: string | null;
   containerName?: string | null;
@@ -33,22 +38,37 @@ export interface CartItemUI {
 }
 
 export function usePOS() {
+  const { user } = useAuth();
+
   const [categories, setCategories] = useState<CategoryRow[]>([]);
   const [products, setProducts] = useState<ProductRow[]>([]);
   const [containers, setContainers] = useState<ContainerRow[]>([]);
+  const [pricingRules, setPricingRules] = useState<PricingRuleRow[]>([]);
+  const [terminals, setTerminals] = useState<TerminalRow[]>([]);
   const [activeCategoryId, setActiveCategoryId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [cart, setCart] = useState<CartItemUI[]>([]);
-  const [discount, setDiscount] = useState<number>(0);
+  const [discount, setDiscountState] = useState<number>(0);
   const [isLoadingCatalog, setIsLoadingCatalog] = useState(true);
   const [isProcessingSale, setIsProcessingSale] = useState(false);
   const [activeTerminalId, setActiveTerminalId] = useState<string | null>(null);
-  const [activeCashierId, setActiveCashierId] = useState<string | null>(null);
   const [activeSession, setActiveSession] = useState<CashRegisterSessionRow | null>(null);
   const [lastSaleResult, setLastSaleResult] = useState<FinalizeSaleResult | null>(null);
   const [catalogError, setCatalogError] = useState<string | null>(null);
 
-  // Carregar sessão ativa de caixa para o terminal
+  const initializedDefaultsRef = useRef(false);
+  const isSubmittingRef = useRef(false);
+  const idempotencyKeyRef = useRef<string | null>(null);
+
+  const activeCashierId = user?.id ?? null;
+  const operatorName = user?.name ?? 'Operador';
+
+  const activeTerminal = useMemo(
+    () => terminals.find((t) => t.id === activeTerminalId) ?? null,
+    [terminals, activeTerminalId]
+  );
+  const activeTerminalCode = activeTerminal?.code ?? 'CAIXA-01';
+
   const checkActiveSession = useCallback(async (terminalId: string | null) => {
     if (!terminalId) {
       setActiveSession(null);
@@ -62,34 +82,27 @@ export function usePOS() {
     }
   }, []);
 
-  // Carregar catálogo inicial
   const loadCatalog = useCallback(async () => {
     try {
       setIsLoadingCatalog(true);
       setCatalogError(null);
-      const [cats, prods, conts, terminals, cashiers] = await Promise.all([
+      const [cats, prods, conts, loadedTerminals, rules] = await Promise.all([
         orderService.getCategories(),
         orderService.getProducts(),
         orderService.getContainers(),
         orderService.getTerminals(),
-        orderService.getCashiers(),
+        orderService.getPricingRules(),
       ]);
 
       setCategories(cats);
       setProducts(prods);
       setContainers(conts);
+      setTerminals(loadedTerminals);
+      setPricingRules(rules);
 
-      if (cats.length > 0 && !activeCategoryId) {
-        setActiveCategoryId(cats[0].id);
-      }
-      if (terminals.length > 0 && !activeTerminalId) {
-        setActiveTerminalId(terminals[0].id);
-        checkActiveSession(terminals[0].id);
-      } else if (activeTerminalId) {
-        checkActiveSession(activeTerminalId);
-      }
-      if (cashiers.length > 0 && !activeCashierId) {
-        setActiveCashierId(cashiers[0].id);
+      if (!initializedDefaultsRef.current && loadedTerminals.length > 0) {
+        initializedDefaultsRef.current = true;
+        setActiveTerminalId(loadedTerminals[0].id);
       }
     } catch (err: any) {
       console.error('Falha ao carregar catálogo PDV:', err);
@@ -97,50 +110,59 @@ export function usePOS() {
     } finally {
       setIsLoadingCatalog(false);
     }
-  }, [activeCategoryId, activeTerminalId, activeCashierId, checkActiveSession]);
+  }, []);
 
   useEffect(() => {
-    loadCatalog();
+    void loadCatalog();
   }, [loadCatalog]);
 
   useEffect(() => {
     if (activeTerminalId) {
-      checkActiveSession(activeTerminalId);
+      void checkActiveSession(activeTerminalId);
+    } else {
+      setActiveSession(null);
     }
   }, [activeTerminalId, checkActiveSession]);
 
-  // Sabores disponíveis (is_flavor = true)
-  const availableFlavors = useMemo(() => {
-    return products.filter(p => p.is_flavor === true);
-  }, [products]);
+  const availableFlavors = useMemo(
+    () => products.filter((p) => p.is_flavor === true),
+    [products]
+  );
 
-  // Recipientes para bola (casquinhas, copos)
-  const scoopContainers = useMemo(() => {
-    return containers.filter(c => c.sale_type === 'SCOOP');
-  }, [containers]);
+  const scoopContainers = useMemo(
+    () => containers.filter((c) => c.sale_type === 'SCOOP'),
+    [containers]
+  );
 
-  // Recipientes para peso (potes térmicos)
-  const weightContainers = useMemo(() => {
-    return containers.filter(c => c.sale_type === 'WEIGHT');
-  }, [containers]);
+  const weightContainers = useMemo(
+    () => containers.filter((c) => c.sale_type === 'WEIGHT'),
+    [containers]
+  );
 
-  // Produtos filtrados por categoria e busca
   const filteredProducts = useMemo(() => {
-    return products.filter(p => {
-      // Se for apenas sabor e estiver na tela de sabores avulsos, ignora ou filtra
+    return products.filter((p) => {
       const matchesCategory = activeCategoryId ? p.category_id === activeCategoryId : true;
-      const matchesSearch = searchQuery.trim() === '' || 
+      const matchesSearch =
+        searchQuery.trim() === '' ||
         p.name.toLowerCase().includes(searchQuery.toLowerCase());
       return matchesCategory && matchesSearch;
     });
   }, [products, activeCategoryId, searchQuery]);
 
-  // Adicionar produto unitário simples ao carrinho
+  const setDiscount = useCallback((value: number) => {
+    idempotencyKeyRef.current = null;
+    setDiscountState(Number.isFinite(value) && value >= 0 ? Number(value.toFixed(2)) : 0);
+  }, []);
+
   const addUnitProduct = useCallback((product: ProductRow) => {
-    const tempId = `unit-${product.id}-${Date.now()}`;
-    setCart(prev => {
-      // Se já existir o mesmo produto unitário sem opções, incrementa quantidade
-      const existingIndex = prev.findIndex(item => item.productId === product.id && item.saleType === 'UNIT');
+    idempotencyKeyRef.current = null;
+    const tempId = `unit-${product.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const unitPrice = Number(product.price);
+
+    setCart((prev) => {
+      const existingIndex = prev.findIndex(
+        (item) => item.productId === product.id && item.saleType === 'UNIT'
+      );
       if (existingIndex >= 0) {
         const updated = [...prev];
         const item = updated[existingIndex];
@@ -148,7 +170,7 @@ export function usePOS() {
         updated[existingIndex] = {
           ...item,
           quantity: newQty,
-          subtotal: Number((item.unitPrice * newQty).toFixed(2))
+          subtotal: Number((item.unitCompositePrice * newQty).toFixed(2)),
         };
         return updated;
       }
@@ -160,164 +182,208 @@ export function usePOS() {
           productId: product.id,
           productName: product.name,
           saleType: 'UNIT',
-          unitPrice: Number(product.price),
+          unitPrice,
+          unitCompositePrice: unitPrice,
           quantity: 1,
-          subtotal: Number(product.price)
-        }
+          subtotal: unitPrice,
+        },
       ];
     });
   }, []);
 
-  // Adicionar sorvete por bola (com recipiente e sabores selecionados)
-  const addScoopItem = useCallback((
-    baseProduct: ProductRow,
-    container: ContainerRow,
-    selectedFlavors: string[],
-    notes?: string
-  ) => {
-    const tempId = `scoop-${container.id}-${Date.now()}`;
-    const scoopCount = selectedFlavors.length || 1;
-    // O preço base é calculado no cliente apenas para exibição rápida; o servidor valida na RPC
-    const containerPrice = Number(container.price || 0);
-    const scoopUnitPrice = Number(baseProduct.price);
-    const itemSubtotal = (scoopUnitPrice * scoopCount) + containerPrice;
+  const addScoopItem = useCallback(
+    (
+      baseProduct: ProductRow,
+      container: ContainerRow,
+      selectedFlavors: string[],
+      notes?: string
+    ) => {
+      idempotencyKeyRef.current = null;
+      const tempId = `scoop-${container.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const pricing = calculateScoopPricing({
+        baseProduct,
+        container,
+        selectedFlavors,
+        availableFlavors,
+        pricingRules,
+      });
 
-    const newItem: CartItemUI = {
-      id: tempId,
-      productId: baseProduct.id,
-      productName: `${container.name} (${scoopCount} ${scoopCount > 1 ? 'bolas' : 'bola'})`,
-      saleType: 'SCOOP',
-      unitPrice: scoopUnitPrice,
-      quantity: 1,
-      containerId: container.id,
-      containerName: container.name,
-      containerPrice,
-      selectedFlavors,
-      notes,
-      subtotal: Number(itemSubtotal.toFixed(2))
-    };
+      const cleanNotes = notes?.trim() || undefined;
 
-    setCart(prev => [...prev, newItem]);
-  }, []);
+      const newItem: CartItemUI = {
+        id: tempId,
+        productId: baseProduct.id,
+        productName: `${container.name} (${pricing.scoopCount} ${pricing.scoopCount > 1 ? 'bolas' : 'bola'})`,
+        saleType: 'SCOOP',
+        unitPrice: Number(baseProduct.price),
+        unitCompositePrice: pricing.unitCompositePrice,
+        quantity: 1,
+        containerId: container.id,
+        containerName: container.name,
+        containerPrice: pricing.containerPrice,
+        selectedFlavors,
+        notes: cleanNotes,
+        subtotal: pricing.unitCompositePrice,
+      };
 
-  // Adicionar produto por peso (balança / tara)
-  const addWeightItem = useCallback((
-    product: ProductRow,
-    container: ContainerRow,
-    grossWeightKg: number,
-    notes?: string
-  ) => {
-    const tempId = `weight-${product.id}-${Date.now()}`;
-    const tareWeightKg = Number(container.tare_weight || 0);
-    const netWeightKg = Math.max(0, Number((grossWeightKg - tareWeightKg).toFixed(3)));
-    const pricePerKg = Number(product.price);
-    const subtotal = Number((netWeightKg * pricePerKg).toFixed(2));
+      setCart((prev) => [...prev, newItem]);
+    },
+    [availableFlavors, pricingRules]
+  );
 
-    const newItem: CartItemUI = {
-      id: tempId,
-      productId: product.id,
-      productName: `${product.name} [${container.name}]`,
-      saleType: 'WEIGHT',
-      unitPrice: pricePerKg,
-      quantity: 1,
-      containerId: container.id,
-      containerName: container.name,
-      tareWeight: tareWeightKg,
-      grossWeight: grossWeightKg,
-      netWeight: netWeightKg,
-      notes,
-      subtotal
-    };
+  const addWeightItem = useCallback(
+    (
+      product: ProductRow,
+      container: ContainerRow,
+      grossWeightKg: number,
+      notes?: string
+    ) => {
+      idempotencyKeyRef.current = null;
+      const tempId = `weight-${product.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const pricing = calculateWeightPricing({
+        product,
+        container,
+        grossWeightKg,
+      });
 
-    setCart(prev => [...prev, newItem]);
-  }, []);
+      const cleanNotes = notes?.trim() || undefined;
 
-  // Atualizar quantidade de um item
+      const newItem: CartItemUI = {
+        id: tempId,
+        productId: product.id,
+        productName: `${product.name} [${container.name}]`,
+        saleType: 'WEIGHT',
+        unitPrice: pricing.pricePerKg,
+        unitCompositePrice: pricing.subtotal,
+        quantity: 1,
+        containerId: container.id,
+        containerName: container.name,
+        containerPrice: pricing.containerPrice,
+        tareWeight: pricing.tareWeightKg,
+        grossWeight: grossWeightKg,
+        netWeight: pricing.netWeightKg,
+        notes: cleanNotes,
+        subtotal: pricing.subtotal,
+      };
+
+      setCart((prev) => [...prev, newItem]);
+    },
+    []
+  );
+
   const updateItemQuantity = useCallback((cartItemId: string, delta: number) => {
-    setCart(prev => prev.map(item => {
-      if (item.id === cartItemId) {
-        if (item.saleType === 'WEIGHT') return item; // Peso não altera quantidade unitária simples
+    idempotencyKeyRef.current = null;
+    setCart((prev) =>
+      prev.map((item) => {
+        if (item.id !== cartItemId) return item;
+        if (item.saleType === 'WEIGHT') return item;
         const newQty = Math.max(1, item.quantity + delta);
-        const subtotal = Number((item.unitPrice * newQty + (item.containerPrice || 0) * newQty).toFixed(2));
+        const subtotal = Number((item.unitCompositePrice * newQty).toFixed(2));
         return {
           ...item,
           quantity: newQty,
-          subtotal
+          subtotal,
         };
-      }
-      return item;
-    }));
+      })
+    );
   }, []);
 
-  // Remover item do carrinho
   const removeCartItem = useCallback((cartItemId: string) => {
-    setCart(prev => prev.filter(item => item.id !== cartItemId));
+    idempotencyKeyRef.current = null;
+    setCart((prev) => prev.filter((item) => item.id !== cartItemId));
   }, []);
 
-  // Limpar carrinho
   const clearCart = useCallback(() => {
+    idempotencyKeyRef.current = null;
     setCart([]);
-    setDiscount(0);
+    setDiscountState(0);
     setLastSaleResult(null);
   }, []);
 
-  // Subtotal e Total
-  const subtotal = useMemo(() => {
-    return Number(cart.reduce((acc, item) => acc + item.subtotal, 0).toFixed(2));
-  }, [cart]);
+  const subtotal = useMemo(
+    () => Number(cart.reduce((acc, item) => acc + item.subtotal, 0).toFixed(2)),
+    [cart]
+  );
 
-  const total = useMemo(() => {
-    return Math.max(0, Number((subtotal - discount).toFixed(2)));
-  }, [subtotal, discount]);
+  const total = useMemo(
+    () => Math.max(0, Number((subtotal - discount).toFixed(2))),
+    [subtotal, discount]
+  );
 
-  // Finalizar a venda chamando a RPC segura
-  const finalizeSale = useCallback(async (payments: PaymentPayload[]): Promise<FinalizeSaleResult> => {
-    if (cart.length === 0) {
-      throw new Error('O carrinho está vazio.');
-    }
+  const finalizeSale = useCallback(
+    async (payments: PaymentPayload[]): Promise<FinalizeSaleResult> => {
+      if (isSubmittingRef.current) {
+        throw new Error('Uma venda já está sendo processada. Aguarde.');
+      }
+      if (cart.length === 0) {
+        throw new Error('O carrinho está vazio.');
+      }
+      if (!activeSession?.id) {
+        throw new Error('Abra o caixa antes de finalizar vendas.');
+      }
+      if (!activeTerminalId) {
+        throw new Error('Nenhum terminal selecionado.');
+      }
 
-    try {
+      isSubmittingRef.current = true;
       setIsProcessingSale(true);
 
-      const itemsPayload: SaleItemPayload[] = cart.map(item => ({
-        product_id: item.productId,
-        quantity: item.quantity,
-        sale_type: item.saleType,
-        container_id: item.containerId || null,
-        gross_weight: item.grossWeight || null,
-        tare_weight: item.tareWeight || null,
-        net_weight: item.netWeight || null,
-        options: item.selectedFlavors ? { flavors: item.selectedFlavors, notes: item.notes } : null,
-        notes: item.notes || null,
-      }));
+      if (!idempotencyKeyRef.current) {
+        idempotencyKeyRef.current =
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? `pos-${crypto.randomUUID()}`
+            : `pos-${Date.now()}-${Math.random().toString(36).substring(2, 11)}`;
+      }
 
-      const payload = {
-        session_id: activeSession?.id || null,
-        terminal_id: activeTerminalId,
-        employee_id: activeCashierId,
-        customer_id: null,
-        discount: discount,
-        items: itemsPayload,
-        payments,
-      };
+      try {
+        const itemsPayload: SaleItemPayload[] = cart.map((item) => ({
+          product_id: item.productId,
+          quantity: item.quantity,
+          sale_type: item.saleType,
+          container_id: item.containerId || null,
+          gross_weight: item.grossWeight || null,
+          tare_weight: item.tareWeight || null,
+          net_weight: item.netWeight || null,
+          options: item.selectedFlavors
+            ? { flavors: item.selectedFlavors, notes: item.notes }
+            : null,
+          notes: item.notes || null,
+        }));
 
-      const result = await orderService.finalizeSale(payload);
-      setLastSaleResult(result);
-      setCart([]);
-      setDiscount(0);
-      return result;
-    } catch (err: any) {
-      console.error('Erro ao finalizar venda no PDV:', err);
-      throw err;
-    } finally {
-      setIsProcessingSale(false);
-    }
-  }, [cart, discount, activeTerminalId, activeCashierId, activeSession]);
+        const payload = {
+          session_id: activeSession.id,
+          terminal_id: activeTerminalId,
+          employee_id: activeCashierId,
+          customer_id: null,
+          discount,
+          idempotency_key: idempotencyKeyRef.current,
+          items: itemsPayload,
+          payments,
+        };
+
+        const result = await orderService.finalizeSale(payload);
+        idempotencyKeyRef.current = null;
+        setLastSaleResult(result);
+        setCart([]);
+        setDiscountState(0);
+        return result;
+      } catch (err: any) {
+        console.error('Erro ao finalizar venda no PDV:', err);
+        throw err;
+      } finally {
+        isSubmittingRef.current = false;
+        setIsProcessingSale(false);
+      }
+    },
+    [cart, discount, activeTerminalId, activeCashierId, activeSession]
+  );
 
   return {
     categories,
     products,
     containers,
+    pricingRules,
+    terminals,
     scoopContainers,
     weightContainers,
     availableFlavors,
@@ -343,8 +409,9 @@ export function usePOS() {
     catalogError,
     activeTerminalId,
     setActiveTerminalId,
+    activeTerminalCode,
     activeCashierId,
-    setActiveCashierId,
+    operatorName,
     activeSession,
     refreshSession: () => checkActiveSession(activeTerminalId),
     lastSaleResult,

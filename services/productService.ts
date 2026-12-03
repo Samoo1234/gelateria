@@ -36,7 +36,7 @@ export async function getProductsWithCost() {
         .order('name');
 
     if (error) throw error;
-    return data as ProductWithCost[];
+    return (data || []) as unknown as ProductWithCost[];
 }
 
 // Get product by ID
